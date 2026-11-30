@@ -131,17 +131,22 @@ function buildPanel() {
 				artifactStatus.textContent = _('Verified firmware unavailable.');
 				return;
 			}
-			return callBuildStatus().catch(function() { return null; }).then(function(current) {
+			var recheckStarted = performance.now();
+			return callArtifact().catch(function() { return null; }).then(function(current) {
 				if (sequence !== artifactSequence)
 					return;
 				expires = started + reply.remaining_ms;
 				if (!current || current.available !== true || current.tracking_ref !== tracking ||
-				    current.attempt_ref !== attempt || current.status !== 'SUCCEEDED' ||
+				    current.attempt_ref !== attempt || current.verified !== true ||
+				    current.confirmation !== reply.confirmation || current.filename !== reply.filename ||
+				    current.size_bytes !== reply.size_bytes || current.sha256 !== reply.sha256 ||
 				    current.flash_ready !== false || current.dispatch_allowed !== false ||
-				    performance.now() >= expires) {
+				    !Number.isSafeInteger(current.remaining_ms) ||
+				    performance.now() >= Math.min(expires, recheckStarted + current.remaining_ms)) {
 					artifactStatus.textContent = _('Verified firmware unavailable.');
 					return;
 				}
+				expires = Math.min(expires, recheckStarted + current.remaining_ms);
 				selection = reply.confirmation;
 				artifactStatus.textContent = _('Verified') + ' · ' + reply.filename + ' · ' + reply.size_bytes +
 					' B · SHA256 ' + reply.sha256;

@@ -601,15 +601,19 @@ def create_app(
         )
         return _response(task, store=store)
 
-    @app.get("/builds/{request_id}/artifacts", response_model=ArtifactResponse)
-    async def get_artifact(
-        request: Request, request_id: str = ApiPath(pattern=REQUEST_PATTERN, min_length=1, max_length=128),
-        identity: DeviceIdentity = Depends(authenticate),
-    ) -> ArtifactResponse:
-        apply_rate_limit(identity, "GET:/builds/artifacts")
-        task = store.get_task(identity.device_id, request_id)
+    def artifact_task(identity, request_id, endpoint):
+        apply_rate_limit(identity, endpoint)
+        return store.get_task(identity.device_id, request_id)
+
+    def recheck_artifact_access(request, identity, task):
+        if (authenticate(request, request.headers.get("authorization")) != identity
+                or store.get_task(identity.device_id, task.request_id) != task):
+            raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+
+    def artifact_metadata(request, identity, request_id):
+        task = artifact_task(identity, request_id, "GET:/builds/artifacts")
         if t14b_service and task.status == TaskStatus.VERIFYING_ARTIFACT:
-            task = await run_external(t14b_service.verify_artifact, task)
+            task = t14b_service.verify_artifact(task)
         raw = store.get_verified_artifact(task.internal_task_id)
         if raw is None:
             raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
@@ -617,10 +621,16 @@ def create_app(
         if record.provenance_digest:
             if not t14b_service:
                 raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
-            await run_external(t14b_service.check_artifact_binding, task, record.model_dump())
-            authenticate(request, request.headers.get("authorization"))
-            store.get_task(identity.device_id, request_id)
+            t14b_service.check_artifact_binding(task, record.model_dump())
+        recheck_artifact_access(request, identity, task)
         return record
+
+    @app.get("/builds/{request_id}/artifacts", response_model=ArtifactResponse)
+    async def get_artifact(
+        request: Request, request_id: str = ApiPath(pattern=REQUEST_PATTERN, min_length=1, max_length=128),
+        identity: DeviceIdentity = Depends(authenticate),
+    ) -> ArtifactResponse:
+        return await run_external(artifact_metadata, request, identity, request_id)
 
     delivery_slots = asyncio.Semaphore(settings.external_workers)
 
@@ -630,8 +640,7 @@ def create_app(
         pin: str = Header(alias="X-Provenance-SHA256", pattern=r"^[a-f0-9]{64}$"),
         identity: DeviceIdentity = Depends(authenticate),
     ):
-        apply_rate_limit(identity, "GET:/builds/artifacts/content")
-        task = store.get_task(identity.device_id, request_id)
+        task = await run_external(artifact_task, identity, request_id, "GET:/builds/artifacts/content")
         if not t14b_service:
             raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
         if delivery_slots.locked():
@@ -640,9 +649,7 @@ def create_app(
         stream = None
         try:
             stream, record = await run_external(t14b_service.prepare_download, task, pin)
-            if (authenticate(request, request.headers.get("authorization")) != identity
-                    or store.get_task(identity.device_id, request_id) != task):
-                raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+            await run_external(recheck_artifact_access, request, identity, task)
             return VerifiedFileResponse(stream, record, delivery_slots)
         except BaseException:
             if stream is not None:

@@ -691,10 +691,14 @@ def test_handoff_expiry_after_tracking_write_still_blocks_post(client, build_env
                                    "log_text", "log_limited", "log_out_of_order", "log_task_switch",
                                    "artifact_new_query", "artifact_new_attempt", "artifact_switch", "artifact_late_attempt"])
 def test_build_panel_requires_click_and_ignores_late_status(event):
+    exercise_build_panel(event)
+
+
+def exercise_build_panel(event, captured=None):
     # Evaluate the real view function with controllable RPC promises and DOM nodes.
     program = r"""
 const fs = require('fs'), assert = require('node:assert/strict');
-const { event } = JSON.parse(fs.readFileSync(0));
+const { event, captured } = JSON.parse(fs.readFileSync(0));
 const source = fs.readFileSync(process.argv[2], 'utf8');
 const rpcCalls = [], nodes = [];
 let resolveOld, resolveSubmit, resolveOldLog, statusReads = 0, logReads = 0, scanChanged = false;
@@ -706,13 +710,15 @@ const rpc = {declare: spec => (...args) => {
   rpcCalls.push([spec.method, ...args]);
   if (spec.method === 'build_candidate') return Promise.resolve(scanChanged ? {available:false} :
     {available:true, confirmation:token, action:event === 'refresh' ? 'retry' : 'submit'});
+  if (captured && spec.method === 'build_status') return Promise.resolve(captured.status);
+  if (captured && spec.method === 'build_artifact') return Promise.resolve(captured.artifacts.shift());
   if (spec.method === 'build_artifact') {
     assert.deepEqual(args, []);
     const result = {available:true, verified:true, filename:'verified.img', size_bytes:8192,
       sha256:token, remaining_ms:10000, confirmation:token, tracking_ref:token, attempt_ref:token,
       dispatch_allowed:false, flash_ready:false};
     if (!resolveOldLog) return new Promise(resolve => { resolveOldLog = () => resolve({...result, filename:'stale.img'}); });
-    return Promise.resolve(result);
+    return Promise.resolve(event === 'artifact_late_attempt' ? {...result, attempt_ref:nextToken} : result);
   }
   if (spec.method === 'build_status') {
     ++statusReads;
@@ -781,6 +787,12 @@ const panel = new Function('rpc','E','_',
     assert.equal(submit.events.click(), undefined);
     await refresh.events.click();
     assert.match(status.textContent, /RUNNING/);
+  } else if (captured) {
+    const [query, download] = nodes.filter(n=>n.tag === 'button').slice(-2);
+    await query.events.click();
+    assert.equal(captured.artifacts.length, 0);
+    assert.equal(download.disabled, true);
+    assert.match(nodes.filter(n=>n.attrs.role === 'status').at(-1).textContent, /unavailable/);
   } else if (event.startsWith('artifact_')) {
     const [query, download] = nodes.filter(n=>n.tag === 'button').slice(-2);
     const info = nodes.filter(n=>n.attrs.role === 'status').at(-1);
@@ -828,7 +840,7 @@ const panel = new Function('rpc','E','_',
   process.stdout.write(JSON.stringify(expected));
 })().catch(error => { console.error(error); process.exit(1); });
 """
-    assert run_node(program, {"event": event}) == int(event in {"lost", "denied"})
+    assert run_node(program, {"event": event, "captured": captured}) == int(event in {"lost", "denied"})
 
 
 def test_refresh_reconciles_unknown_mock_dispatch_without_retry(client, build_environment):
@@ -1261,3 +1273,13 @@ def test_cgi_accepts_only_session_and_selection(client, monkeypatch, method, que
         assert calls == [(client.DIRECTORY, client.STAGING, "b" * 64, "a" * 32, output)]
     else:
         assert not calls and output.getvalue().startswith(b"Status: 403")
+
+def test_view_rechecks_artifact_when_terminal_task_status_still_points_to_old_attempt(client, verified_delivery):
+    directory, _, _, github, _, _, first, _, _, calls = verified_delivery
+    github.runs = [github.run(status="completed", conclusion="success", run_attempt=2)]
+    status = build_rpc(client, directory, "build_status")
+    assert status["status"] == "SUCCEEDED" and status["attempt_ref"] == first["attempt_ref"]
+    with pytest.raises(client.Unavailable) as denied:
+        build_rpc(client, directory, "build_artifact")
+    exercise_build_panel("upstream_rerun", {"status": status, "artifacts": [first, client.error(str(denied.value))]})
+    assert github.dispatch_calls == 1 and all(data is None for _, data in calls)

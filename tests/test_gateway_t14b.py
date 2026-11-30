@@ -1645,3 +1645,63 @@ def test_artifact_lock_registry_keeps_waiters_on_one_lock_after_failure(tmp_path
     with worker._artifact_lock_guard:
         assert task.internal_task_id not in worker._artifact_locks
 
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("waiting_path", ["artifacts", "artifacts/content"])
+async def test_artifact_write_lock_wait_allows_another_download_to_continue(tmp_path, monkeypatch, waiting_path):
+    store, _, github, worker = service(tmp_path)
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
+    github.runs = [github.run(status="completed", conclusion="success")]
+    task = worker.poll(task)
+    firmware = os.urandom(96 * 1024)
+    github.artifact = artifact_zip(task, store.get_dispatch_intent(task.internal_task_id), firmware=firmware)
+    worker.verify_artifact(task)
+    pin = json.loads(store.get_verified_artifact(task.internal_task_id))["provenance_digest"]
+    app = create_app(GatewaySettings(database_path=store.path, trusted_repository=REPOSITORY,
+                                     dispatch_enabled=True), verifier=TrustedVerifier(), t14b_service=worker)
+    token = store.issue_credential(task.device_id, ttl_seconds=120)
+    headers = {"Authorization": "Bearer " + token, "X-Provenance-SHA256": pin}
+    base = "/builds/" + task.request_id + "/"
+    first_chunk, second_chunk, writer_waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    db_threads = []
+    connect = app.state.store._connect
+
+    def traced_connection():
+        db_threads.append(threading.get_ident())
+        conn = connect()
+        def trace(sql):
+            if first_chunk.is_set() and sql == "BEGIN IMMEDIATE":
+                loop.call_soon_threadsafe(writer_waiting.set)
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(app.state.store, "_connect", traced_connection)
+
+    async def observe_stream(scope, receive, send):
+        async def forward(message):
+            await send(message)
+            if message["type"] == "http.response.body" and message["body"]:
+                if first_chunk.is_set():
+                    second_chunk.set()
+                else:
+                    first_chunk.set()
+                    await asyncio.wait_for(writer_waiting.wait(), 5)
+        await app(scope, receive, forward if (b"x-observe-stream", b"1") in scope["headers"] else send)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=observe_stream), base_url="https://test") as client:
+        active = asyncio.create_task(client.get(base + "artifacts/content", headers=headers | {"X-Observe-Stream": "1"}))
+        await asyncio.wait_for(first_chunk.wait(), 5)
+        with store._connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            waiting = asyncio.create_task(client.get(base + waiting_path, headers=headers))
+            try:
+                await asyncio.wait_for(second_chunk.wait(), 5)
+            finally:
+                writer.rollback()
+        streamed, resumed = await asyncio.gather(active, waiting)
+    assert streamed.status_code == resumed.status_code == 200
+    assert streamed.content == firmware
+    assert db_threads and threading.get_ident() not in db_threads
+    assert github.dispatch_calls == 1

@@ -101,7 +101,9 @@ the device, internal task, positive integer Run/Attempt, trusted code commit,
 evidence commit and Build Input against the verified artifact record.
 LuCI displays the verified filename, byte count and SHA256. A new status
 lookup, submission or artifact lookup invalidates the prior selection. The view
-also checks an opaque attempt reference and the remaining task lifetime.
+repeats the artifact query immediately before enabling download. Both reads
+must match the current task, attempt and selection digest, and the earlier
+remaining lifetime applies. Each query checks the live upstream Run/Attempt.
 A refresh only performs queries.
 
 An explicit click posts a small form to the fixed same-origin
