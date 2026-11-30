@@ -241,8 +241,8 @@ class GitHubRESTClient:
             "build_input_digest": match.group("digest") if match else None,
             "status": value.get("status"), "conclusion": value.get("conclusion"),
         }
-        if (not isinstance(fields["run_id"], int)
-                or not isinstance(fields["run_attempt"], int)
+        if (type(fields["run_id"]) is not int or fields["run_id"] <= 0
+                or type(fields["run_attempt"]) is not int or fields["run_attempt"] <= 0
                 or any(not isinstance(fields[key], str) for key in (
                     "repository", "workflow_id", "event", "head_sha", "dispatch_ref",
                     "external_task_id", "build_input_digest", "status",
@@ -385,7 +385,8 @@ _SECRET = re.compile(
 )
 _TOKEN = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
-    r"|(?<![A-Za-z0-9_-])[a-f0-9]{32}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"
+    # Device credentials have a fixed length and may be embedded in other text.
+    r"|[a-f0-9]{32}\.[A-Za-z0-9_-]{43}"
 )
 _BEARER = re.compile(r"(?i)\bbearer +[^\s,;]+")
 _MAX_LOG_LINE = 1000

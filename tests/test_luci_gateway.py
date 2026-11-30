@@ -825,6 +825,41 @@ def test_build_logs_are_bound_read_only_and_redacted(client, build_environment):
     assert calls == [("/builds/request-001", None)]
 
 
+def test_embedded_device_credential_is_redacted_before_gateway_and_luci_output(
+    client, build_environment, monkeypatch,
+):
+    from test_gateway_t14b import WORKFLOW, log_zip
+
+    directory, _, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    # Shape-only fixture. It is never registered as a credential.
+    synthetic = "a" * 32 + "." + "Z" * 43
+    github.logs = log_zip(f"{synthetic}\nref-{synthetic}\ncontext=job{synthetic}done ok\n".encode())
+    candidate = build_rpc(client, directory, "build_candidate")
+    submit_build(client, directory, candidate)
+    calls.clear()
+    exchange = client.exchange
+    gateway_lines = []
+
+    def observe_gateway(endpoint, bearer, path, data):
+        if bearer == synthetic:
+            pytest.fail("fixture must differ from the configured Bearer", pytrace=False)
+        result = exchange(endpoint, bearer, path, data)
+        if path.endswith("/logs"):
+            gateway_lines.extend(result["lines"])
+        return result
+
+    monkeypatch.setattr(client, "exchange", observe_gateway)
+    output = build_rpc(client, directory, "build_logs")
+    expected = ["[REDACTED_TOKEN]", "ref-[REDACTED_TOKEN]", "context=job[REDACTED_TOKEN]done ok"]
+    if any(synthetic in line for line in gateway_lines + output["lines"]):
+        pytest.fail("synthetic device credential survived log redaction", pytrace=False)
+    assert gateway_lines == output["lines"] == expected
+    assert output["truncated"] is output["flash_ready"] is output["dispatch_allowed"] is False
+    assert calls == [("/builds/request-001", None), ("/builds/request-001/logs", None)]
+    assert github.dispatch_calls == 1
+
+
 @pytest.mark.parametrize("defect", ["device", "task", "run", "attempt", "missing_attempt", "unbound_status", "lines",
                                    "bytes", "controls", "credential", "changed_task", "display_truncation"])
 def test_build_logs_reject_unbound_replies_and_cap_display(client, build_environment, monkeypatch, defect):
