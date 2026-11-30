@@ -17,6 +17,7 @@ var callAnalyze = rpc.declare({ object: 'smart_upgrade', method: 'analyze', para
 
 var callBuildCandidate = rpc.declare({ object: 'smart_upgrade', method: 'build_candidate', expect: {} });
 var callBuildStatus = rpc.declare({ object: 'smart_upgrade', method: 'build_status', expect: {} });
+var callArtifact = rpc.declare({ object: 'smart_upgrade', method: 'build_artifact', expect: {} });
 var callBuildLogs = rpc.declare({ object: 'smart_upgrade', method: 'build_logs', expect: {} });
 var callBuildSubmit = rpc.declare({ object: 'smart_upgrade', method: 'build_submit', params: [ 'confirmation', 'action' ], expect: {} });
 
@@ -100,6 +101,57 @@ function buildPanel() {
 	var logButton = E('button', { 'class': 'cbi-button', 'type': 'button', 'disabled': true }, _('Load build logs'));
 	var logStatus = E('p', { 'role': 'status', 'aria-live': 'polite' });
 	var logText = E('pre', { 'class': 'smart-upgrade-report', 'hidden': true });
+	var artifactButton = E('button', { 'class': 'cbi-button', 'type': 'button', 'disabled': true }, _('Check verified firmware'));
+	var downloadButton = E('button', { 'class': 'cbi-button', 'type': 'button', 'disabled': true }, _('Download verified firmware'));
+	var artifactStatus = E('p', { 'role': 'status', 'aria-live': 'polite' });
+	var artifactSequence = 0, attempt = null, selection = null, expires = 0, expiryTimer;
+
+	function clearArtifact() {
+		++artifactSequence;
+		clearTimeout(expiryTimer);
+		selection = null;
+		downloadButton.disabled = true;
+		artifactStatus.textContent = '';
+	}
+
+	function checkArtifact() {
+		clearArtifact();
+		if (!tracking || !attempt)
+			return;
+		var sequence = artifactSequence, started = performance.now();
+		return callArtifact().catch(function() { return null; }).then(function(reply) {
+			if (sequence !== artifactSequence)
+				return;
+			if (!reply || reply.available !== true || reply.verified !== true ||
+			    reply.tracking_ref !== tracking || reply.attempt_ref !== attempt ||
+			    reply.dispatch_allowed !== false || reply.flash_ready !== false ||
+			    !/^[a-f0-9]{64}$/.test(reply.confirmation) || !/^[a-f0-9]{64}$/.test(reply.sha256) ||
+			    typeof reply.filename !== 'string' || !Number.isSafeInteger(reply.size_bytes) || reply.size_bytes <= 0 ||
+			    !Number.isSafeInteger(reply.remaining_ms) || started + reply.remaining_ms <= performance.now()) {
+				artifactStatus.textContent = _('Verified firmware unavailable.');
+				return;
+			}
+			selection = reply.confirmation;
+			expires = started + reply.remaining_ms;
+			artifactStatus.textContent = _('Verified') + ' · ' + reply.filename + ' · ' + reply.size_bytes +
+				' B · SHA256 ' + reply.sha256;
+			downloadButton.disabled = false;
+			expiryTimer = setTimeout(clearArtifact, Math.min(expires - performance.now(), 2147483647));
+		});
+	}
+
+	function downloadArtifact() {
+		if (!selection || performance.now() >= expires)
+			return clearArtifact();
+		var form = E('form', { method: 'post', action: '/cgi-bin/smart-upgrade-artifact' }, [
+			E('input', { type: 'hidden', name: 'sessionid', value: rpc.getSessionID() }),
+			E('input', { type: 'hidden', name: 'confirmation', value: selection })
+		]);
+		document.body.appendChild(form);
+		form.submit();
+		form.remove();
+	}
+
 	var unavailable = _('Build status unavailable. Refresh to check the recorded request.');
 
 	function showCandidate(reply) {
@@ -129,6 +181,8 @@ function buildPanel() {
 				status.textContent = _('Gateway build status') + ' · ' + reply.status;
 				if (typeof reply.tracking_ref === 'string' && /^[a-f0-9]{64}$/.test(reply.tracking_ref)) {
 					tracking = reply.tracking_ref;
+					attempt = typeof reply.attempt_ref === 'string' && /^[a-f0-9]{64}$/.test(reply.attempt_ref) ? reply.attempt_ref : null;
+					artifactButton.disabled = !attempt || !['VERIFYING_ARTIFACT', 'SUCCEEDED'].includes(reply.status);
 					logButton.disabled = false;
 				}
 			} else if (reply && reply.error_code === 'BUILD_NOT_TRACKED')
@@ -141,6 +195,9 @@ function buildPanel() {
 	}
 
 	function clearLogs() {
+		clearArtifact();
+		attempt = null;
+		artifactButton.disabled = true;
 		++logSequence;
 		tracking = null;
 		logButton.disabled = true;
@@ -198,11 +255,13 @@ function buildPanel() {
 	retry.addEventListener('click', function() { return submit('retry'); });
 	refresh.addEventListener('click', loadStatus);
 	logButton.addEventListener('click', loadLogs);
+	artifactButton.addEventListener('click', checkArtifact);
+	downloadButton.addEventListener('click', downloadArtifact);
 	loadCandidate();
 	loadStatus();
 	return {
 		node: section(_('Gateway build request'), _('A current admitted request and independent Gateway authorization are required.'), [
-			button, retry, refresh, status, feedback, logButton, logStatus, logText
+			button, retry, refresh, status, feedback, logButton, logStatus, logText, artifactButton, artifactStatus, downloadButton
 		]),
 		check: loadCandidate,
 		invalidateCandidate: function() {

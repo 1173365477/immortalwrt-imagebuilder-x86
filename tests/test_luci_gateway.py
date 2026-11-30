@@ -1,5 +1,7 @@
 """T16 server transport and LuCI result binding without a device or live Gateway."""
 
+import hashlib
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -419,6 +421,13 @@ view.render([{}, {}, {}, {}]);
     }[event]
 
 
+class BinaryReply(io.BytesIO):
+    def __init__(self, status, headers, data):
+        super().__init__(data)
+        self.status = status
+        self.getheader = headers.get
+
+
 @pytest.fixture
 def build_environment(tmp_path, client, monkeypatch):
     from test_gateway_build_admission import app_client
@@ -451,9 +460,24 @@ def build_environment(tmp_path, client, monkeypatch):
                 raise client.Unavailable("BUILD_TASK_NOT_FOUND")
             if response.status_code in (401, 403):
                 raise client.Unavailable("GATEWAY_POLICY")
+            if response.status_code in (409, 410) and data is None:
+                raise client.Unavailable("GATEWAY_UNAVAILABLE")
             assert response.status_code in (200, 201)
             return response.json()
 
+        class BinaryConnection:
+            def request(self, method, path, headers):
+                assert method == "GET" and path.endswith("/artifacts/content")
+                calls.append((path, None))
+                self.response = gateway.get(path, headers=headers)
+
+            def getresponse(self):
+                return BinaryReply(self.response.status_code, self.response.headers, self.response.content)
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(client, "https_connection", lambda endpoint: BinaryConnection())
         monkeypatch.setattr(client, "exchange", exchange)
         yield directory, handoff, store, github, admission_id, calls
 
@@ -664,7 +688,8 @@ def test_handoff_expiry_after_tracking_write_still_blocks_post(client, build_env
 
 
 @pytest.mark.parametrize("event", ["lost", "refresh", "unknown", "404", "denied", "out_of_order", "scan_changed",
-                                   "log_text", "log_limited", "log_out_of_order", "log_task_switch"])
+                                   "log_text", "log_limited", "log_out_of_order", "log_task_switch",
+                                   "artifact_new_query", "artifact_new_attempt", "artifact_switch"])
 def test_build_panel_requires_click_and_ignores_late_status(event):
     # Evaluate the real view function with controllable RPC promises and DOM nodes.
     program = r"""
@@ -681,8 +706,19 @@ const rpc = {declare: spec => (...args) => {
   rpcCalls.push([spec.method, ...args]);
   if (spec.method === 'build_candidate') return Promise.resolve(scanChanged ? {available:false} :
     {available:true, confirmation:token, action:event === 'refresh' ? 'retry' : 'submit'});
+  if (spec.method === 'build_artifact') {
+    assert.deepEqual(args, []);
+    const result = {available:true, verified:true, filename:'verified.img', size_bytes:8192,
+      sha256:token, remaining_ms:10000, confirmation:token, tracking_ref:token, attempt_ref:token,
+      dispatch_allowed:false, flash_ready:false};
+    if (!resolveOldLog) return new Promise(resolve => { resolveOldLog = () => resolve({...result, filename:'stale.img'}); });
+    return Promise.resolve(result);
+  }
   if (spec.method === 'build_status') {
     ++statusReads;
+    if (event.startsWith('artifact_')) return Promise.resolve({available:true, status:'SUCCEEDED',
+      tracking_ref:event === 'artifact_switch' && statusReads > 1 ? nextToken : token,
+      attempt_ref:event === 'artifact_new_attempt' && statusReads > 1 ? nextToken : token});
     if (event === 'out_of_order' && statusReads === 1)
       return new Promise(resolve => { resolveOld = resolve; });
     if (event === '404') return Promise.resolve({available:false, error_code:'BUILD_TASK_NOT_FOUND'});
@@ -744,6 +780,19 @@ const panel = new Function('rpc','E','_',
     assert.equal(submit.events.click(), undefined);
     await refresh.events.click();
     assert.match(status.textContent, /RUNNING/);
+  } else if (event.startsWith('artifact_')) {
+    const [query, download] = nodes.filter(n=>n.tag === 'button').slice(-2);
+    const info = nodes.filter(n=>n.attrs.role === 'status').at(-1);
+    const initial = query.events.click();
+    if (event === 'artifact_new_query') await query.events.click();
+    else await refresh.events.click();
+    resolveOldLog();
+    await initial;
+    assert.equal(download.disabled, event !== 'artifact_new_query');
+    assert.ok(!info.textContent.includes('stale.img'));
+    if (event === 'artifact_new_query') assert.match(info.textContent, /verified.img/);
+    await refresh.events.click();
+    assert.equal(download.disabled, true);
   } else if (event.startsWith('log_')) {
     assert.equal(logReads, 0);
     const first = logs.events.click();
@@ -1009,3 +1058,179 @@ def test_build_retry_requires_durable_tracking_after_directory_sync_failure(
     assert calls == [("/builds", handoff["request"])] * 2
     assert json.loads(path.read_bytes()) == state
     assert github.dispatch_calls == 1
+
+
+@pytest.fixture
+def verified_delivery(client, build_environment, monkeypatch):
+    from test_gateway_t14b import WORKFLOW, artifact_zip
+
+    directory, _, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    submit_build(client, directory, build_rpc(client, directory, "build_candidate"))
+    github.runs = [github.run(status="completed", conclusion="success")]
+    task = store.get_task("router-a", "request-001")
+    intent = store.get_dispatch_intent(task.internal_task_id)
+    firmware = bytes(range(256)) * 350
+    # Stored ZIP fixture stays below the verifier's ratio limit.
+    github.artifact = artifact_zip(task, intent, firmware=firmware)
+    calls.clear()
+    receipt = build_rpc(client, directory, "build_artifact")
+    assert github.dispatch_calls == 1 and all(data is None for _, data in calls)
+    assert receipt["verified"] and receipt["flash_ready"] is receipt["dispatch_allowed"] is False
+    assert receipt["sha256"] == hashlib.sha256(firmware).hexdigest()
+    staging = directory.parent / "staging"
+    staging.mkdir(mode=0o700)
+    sessions = []
+    monkeypatch.setattr(client, "require_session", sessions.append)
+    return directory, staging, store, github, task, intent, receipt, firmware, sessions, calls
+
+
+@pytest.mark.parametrize("event", ["ok", "replaced", "provenance", "attempt", "wrong_task",
+                                   "revoked", "expired", "busy", "cross_device", "archive_truncated",
+                                   "revoked_during_transfer", "switch_after_staging", "interrupted",
+                                   "legacy_record"])
+def test_verified_artifact_delivery(client, verified_delivery, monkeypatch, event):
+    from test_gateway_t14b import artifact_zip
+
+    directory, staging, store, github, task, intent, receipt, firmware, sessions, calls = verified_delivery
+    token = client.configuration(directory)[0]["bearer"]
+    output = io.BytesIO()
+    query_pin = receipt["confirmation"]
+    if event == "replaced":
+        github.artifact = artifact_zip(task, intent, firmware=b"changed")
+    if event == "provenance":
+        github.artifact = artifact_zip(task, intent, firmware=firmware, mutate=lambda p: p.update(target={"x": 1}))
+    if event == "attempt":
+        github.runs = [github.run(status="completed", conclusion="success", run_attempt=2)]
+    if event == "archive_truncated":
+        github.artifact = github.artifact[:-32]
+    if event == "wrong_task":
+        query_pin = "0" * 64
+    if event == "revoked":
+        store.revoke_credential(token.split(".")[0])
+    if event == "expired":
+        with store._connect() as conn:
+            conn.execute("UPDATE build_tasks SET expires_at=1")
+    if event == "legacy_record":
+        with store._connect() as conn:
+            conn.execute("UPDATE verified_artifacts SET metadata_json=json_remove(metadata_json, '$.provenance_digest')")
+    if event == "cross_device":
+        config = client.configuration(directory)[0]
+        write_private(directory / "gateway.json", {**config, "bearer": store.issue_credential("router-b", ttl_seconds=60)})
+    if event == "busy":
+        def busy(*args):
+            raise BlockingIOError
+        monkeypatch.setattr(client.fcntl, "flock", busy)
+    if event in {"revoked_during_transfer", "switch_after_staging", "interrupted"}:
+        receive = client.receive_firmware
+
+        def during(response, record, file):
+            if event == "interrupted":
+                raise ConnectionResetError
+            receive(response, record, file)
+            if event == "revoked_during_transfer":
+                store.revoke_credential(token.split(".")[0])
+            else:
+                (directory / client.BUILD_STATE).unlink()
+
+        monkeypatch.setattr(client, "receive_firmware", during)
+
+    if event == "ok":
+        client.download_current(directory, staging, query_pin, "session", output)
+        headers, data = output.getvalue().split(b"\r\n\r\n")
+        assert data == firmware and len(data) == receipt["size_bytes"]
+        assert hashlib.sha256(data).hexdigest() == receipt["sha256"]
+        assert token.encode() not in headers and str(directory).encode() not in headers
+        assert len(sessions) == 2
+    else:
+        with pytest.raises((ValueError, OSError, client.Unavailable)):
+            client.download_current(directory, staging, query_pin, "session", output)
+        assert not output.getvalue()
+    assert list(staging.iterdir()) == []
+    assert github.dispatch_calls == 1 and all(data is None for _, data in calls)
+
+
+@pytest.mark.parametrize("change", ["sha256", "oversize", "short", "encoding", "status", "pin"])
+def test_router_rejects_incomplete_or_unbound_binary(client, change):
+    data = b"firmware"
+    record = {"size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "provenance_digest": "f" * 64}
+    headers = {"Content-Type": "application/octet-stream", "Content-Length": str(len(data)),
+               "X-Provenance-SHA256": record["provenance_digest"]}
+    if change == "oversize":
+        headers["Content-Length"] = str(client.MAX_FIRMWARE + 1)
+    if change == "encoding":
+        headers["Content-Encoding"] = "gzip"
+    if change == "pin":
+        headers["X-Provenance-SHA256"] = "0" * 64
+    if change == "short":
+        data = data[:-1]
+    if change == "sha256":
+        data = b"mismatch"
+    with pytest.raises(ValueError):
+        client.receive_firmware(BinaryReply(201 if change == "status" else 200, headers, data), record, io.BytesIO())
+
+
+@pytest.mark.parametrize("field,value", [
+    ("device_id", "other"), ("internal_task_id", "other"), ("evidence_commit_sha", "f" * 40),
+    ("build_input_digest", "f" * 64), ("trusted_code_commit_sha", None),
+    ("github_run_id", None), ("github_run_attempt", True), ("github_run_attempt", 2),
+    ("size_bytes", 256 * 1024 * 1024 + 1), ("filename", "/private/file"),
+    ("filename", BEARER), ("provenance_digest", None),
+])
+def test_artifact_metadata_fails_closed(client, verified_delivery, monkeypatch, field, value):
+    directory = verified_delivery[0]
+    exchange = client.exchange
+
+    def altered(endpoint, bearer, path, data):
+        result = exchange(endpoint, bearer, path, data)
+        if path.endswith("/artifacts"):
+            result[field] = value
+        return result
+
+    monkeypatch.setattr(client, "exchange", altered)
+    with pytest.raises(client.Unavailable):
+        build_rpc(client, directory, "build_artifact")
+
+
+def test_concurrent_download_keeps_one_private_spool(client, verified_delivery, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    directory, staging, _, _, _, _, receipt, firmware, _, calls = verified_delivery
+    started, resume = threading.Event(), threading.Event()
+    receive = client.receive_firmware
+
+    def pause(response, record, stream):
+        started.set()
+        assert resume.wait(10)
+        receive(response, record, stream)
+
+    monkeypatch.setattr(client, "receive_firmware", pause)
+    first, second = io.BytesIO(), io.BytesIO()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(client.download_current, directory, staging, receipt["confirmation"], "session", first)
+        try:
+            assert started.wait(10)
+            with pytest.raises(BlockingIOError):
+                client.download_current(directory, staging, receipt["confirmation"], "session", second)
+        finally:
+            resume.set()
+        active.result(10)
+    assert not second.getvalue() and first.getvalue().endswith(firmware)
+    assert sum(path.endswith("/content") for path, _ in calls) == 1
+
+
+def test_download_acl_uses_exact_rpc_permission(client, monkeypatch):
+    calls = []
+    def denied(argv, *, input, **kwargs):
+        calls.append((argv, json.loads(input)))
+        return subprocess.CompletedProcess(argv, 0, stdout=b'{"access":false}')
+    monkeypatch.setattr(client.subprocess, "run", denied)
+    session = "1" * 32
+    for value in ["0" * 32, "bad", session]:
+        with pytest.raises(ValueError):
+            client.require_session(value)
+    assert len(calls) == 1
+    argv, query = calls[0]
+    assert session not in repr(argv) and query == {
+        "ubus_rpc_session": session, "scope": "ubus", "object": "smart_upgrade", "function": "build_artifact"
+    }

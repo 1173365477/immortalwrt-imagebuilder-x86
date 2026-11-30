@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -283,7 +284,7 @@ class T14BService:
                 )
             )
             try:
-                metadata = verify_artifact_zip(download, current, intent)
+                metadata = verify_artifact_zip(download, current, intent, private_values=(token,))
             finally:
                 download.close()
             return self.store.store_verified_artifact(
@@ -302,6 +303,57 @@ class T14BService:
             if lock_acquired:
                 entry.lock.release()
             self._unregister_artifact_lock(task.internal_task_id, entry)
+
+    def check_artifact_binding(self, task: TaskRecord, record: dict):
+        intent = self._intent(task)
+        expected = {
+            "device_id": task.device_id, "request_id": task.request_id,
+            "internal_task_id": task.internal_task_id, "build_input_id": task.build_input_id,
+            "build_input_digest": task.build_input_digest, "evidence_commit_sha": task.evidence_commit_sha,
+            "trusted_code_commit_sha": intent.trusted_code_commit_sha,
+            "github_run_id": task.github_run_id, "github_run_attempt": task.github_run_attempt,
+        }
+        if (task.status != TaskStatus.SUCCEEDED
+                or any(type(record.get(k)) is not type(v) or record[k] != v for k, v in expected.items())):
+            raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+        token = self.token_provider.get()
+        run = self._read(lambda: self.github.get_run(token, self.repository, task.github_run_id))
+        validate_run(run, intent)
+        if run.repository != task.repository or run.status != "completed" or run.conclusion != "success":
+            raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+        return token
+
+    def prepare_download(self, task: TaskRecord, pin: str):
+        raw = self.store.get_verified_artifact(task.internal_task_id)
+        if not raw or task.status != TaskStatus.SUCCEEDED:
+            raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+        saved = json.loads(raw)
+        if not pin or saved.get("provenance_digest") != pin:
+            raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+        intent = self._intent(task)
+        if not self._artifact_slots.acquire(timeout=1):
+            raise GatewayError(ErrorCode.UPSTREAM_UNAVAILABLE, 503)
+        try:
+            token = self.check_artifact_binding(task, saved)
+            download = self._read(lambda: self.github.artifact_zip(
+                token, self.repository, task.github_run_id, task.github_run_attempt,
+            ))
+            try:
+                stream = tempfile.TemporaryFile()
+                try:
+                    verified = verify_artifact_zip(download, task, intent, output=stream, private_values=(token,))
+                    if verified != saved:
+                        raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+                    self.check_artifact_binding(task, saved)
+                    stream.seek(0)
+                    return stream, verified
+                except BaseException:
+                    stream.close()
+                    raise
+            finally:
+                download.close()
+        finally:
+            self._artifact_slots.release()
 
     def logs(self, task: TaskRecord) -> LogResponse:
         intent = self._intent(task)

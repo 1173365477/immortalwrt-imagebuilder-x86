@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Server-only transport and build request recovery for Smart Upgrade."""
 
+from datetime import datetime
+
 import fcntl
 import hashlib
 import http.client
@@ -9,12 +11,14 @@ import json
 import os
 import re
 import signal
+import shutil
+import subprocess
 import ssl
 import stat
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 DIRECTORY = "/etc/smart-upgrade"
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
@@ -25,6 +29,9 @@ MAX_LOG_LINES = 1000
 MAX_LOG_RPC_TEXT = 24 * 1024
 DEADLINE = 15
 BUILD_STATE = "build-requests.json"
+STAGING = "/mnt/smart-upgrade-delivery"
+MAX_FIRMWARE = 256 * 1024 * 1024
+ARTIFACT_DEADLINE = 120
 MAX_TRACKED = 32
 MAX_STATE = 64 * 1024
 BUILD_FIELDS = {"request_id", "build_input_id", "build_input_digest", "repository", "evidence_commit_sha"}
@@ -146,11 +153,15 @@ def bound_reference(directory, device, subject):
         raise Unavailable("SNAPSHOT_REFERENCE_UNAVAILABLE") from None
 
 
-def exchange(endpoint, bearer, path, data):
+def https_connection(endpoint):
     # Direct HTTPS, with checked hostname, system CA bundle and no redirect or proxy.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=CA_BUNDLE)
-    connection = http.client.HTTPSConnection(*endpoint, timeout=DEADLINE, context=context)
+    return http.client.HTTPSConnection(*endpoint, timeout=DEADLINE, context=context)
+
+
+def exchange(endpoint, bearer, path, data):
+    connection = https_connection(endpoint)
     is_log = path.endswith("/logs")
     max_reply = MAX_LOG_REPLY if is_log else MAX_REPLY
     headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
@@ -358,10 +369,44 @@ def build_log_reply(reply, task, config):
     return {"lines": visible, "truncated": reply["truncated"] or len(visible) != len(lines)}
 
 
+def attempt_reference(task):
+    if any(type(task.get(key)) is not int or task[key] <= 0
+           for key in ("github_run_id", "github_run_attempt")):
+        return None
+    return hashlib.sha256(json.dumps([task["internal_task_id"], task["github_run_id"],
+                                      task["github_run_attempt"]]).encode()).hexdigest()
+
+
+def artifact_reply(record, task, config, tracking):
+    identity = ("internal_task_id", "request_id", "github_run_id", "github_run_attempt",
+                "build_input_digest", "build_input_id", "evidence_commit_sha", "trusted_code_commit_sha")
+    if (not attempt_reference(task) or task["status"] not in {"SUCCEEDED", "VERIFYING_ARTIFACT"}
+            or record.get("device_id") != config["device_id"] or record.get("verified") is not True
+            or not matches(COMMIT, task.get("trusted_code_commit_sha"))
+            or any(record.get(k) is not False for k in FLAGS)
+            or any(type(record.get(k)) is not type(task[k]) or record[k] != task[k] for k in identity)
+            or not matches(HEX, record.get("sha256")) or not matches(HEX, record.get("provenance_digest"))
+            or type(record.get("size_bytes")) is not int or not 0 < record["size_bytes"] <= MAX_FIRMWARE
+            or not matches(re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,254}"), record.get("filename"))
+            or TOKEN.search(record["filename"])):
+        raise Unavailable("GATEWAY_RESPONSE_INVALID")
+    expires = task.get("expires_at")
+    if not isinstance(expires, str):
+        raise ValueError("missing expiry")
+    parsed = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+    remaining = int((parsed.timestamp() - time.time()) * 1000)
+    if parsed.tzinfo is None or remaining <= 0:
+        raise ValueError("expired task")
+    public = {"remaining_ms": remaining}
+    public.update({k: record[k] for k in ("filename", "size_bytes", "sha256", "verified")})
+    pin = hashlib.sha256(json.dumps([tracking, record], sort_keys=True).encode()).hexdigest()
+    return {**public, "confirmation": pin, "attempt_ref": attempt_reference(task)}
+
+
 def build_operation(method, config, endpoint, subject, params, directory):
     # Both the device identity and origin are fixed for all locally tracked requests.
     owner = [config["device_id"], *endpoint]
-    if method in {"build_status", "build_logs"}:
+    if method in {"build_status", "build_logs", "build_artifact"}:
         state = read_tracking(directory, owner)
         if state["latest"] is None:
             raise Unavailable("BUILD_NOT_TRACKED")
@@ -370,6 +415,11 @@ def build_operation(method, config, endpoint, subject, params, directory):
         path = "/builds/" + request["request_id"]
         task = exchange(endpoint, config["bearer"], path, None)
         result = build_reply(task, request)
+        if method == "build_status" and attempt_reference(task):
+            result["attempt_ref"] = attempt_reference(task)
+        if method == "build_artifact":
+            record = exchange(endpoint, config["bearer"], path + "/artifacts", None)
+            result = artifact_reply(record, task, config, entry["confirmation"])
         if method == "build_logs":
             if any(type(task.get(key)) is not int or task[key] <= 0
                    for key in ("github_run_id", "github_run_attempt")):
@@ -442,6 +492,14 @@ def inspect_candidate(directory, owner, subject):
     return {"confirmation": confirmation, "action": action}, request, state, handoff
 
 
+def configuration(directory):
+    config = read_private(directory, "gateway.json")
+    if (set(config) != {"url", "device_id", "bearer"}
+            or not matches(MACHINE, config["device_id"]) or not matches(TOKEN, config["bearer"])):
+        raise ValueError("invalid Gateway configuration")
+    return config, origin(config["url"])
+
+
 def invoke(method, subject, raw, directory):
     try:
         params = strict_json(raw)
@@ -460,12 +518,8 @@ def invoke(method, subject, raw, directory):
     except (ValueError, RecursionError):
         raise Unavailable("INVALID_REQUEST") from None
 
-    config = read_private(directory, "gateway.json")
-    if (set(config) != {"url", "device_id", "bearer"}
-            or not matches(MACHINE, config["device_id"]) or not matches(TOKEN, config["bearer"])):
-        raise ValueError("invalid Gateway configuration")
-    endpoint = origin(config["url"])
-    if method in {"build_candidate", "build_submit", "build_status", "build_logs"}:
+    config, endpoint = configuration(directory)
+    if method in {"build_candidate", "build_submit", "build_status", "build_logs", "build_artifact"}:
         return {"available": True, **FLAGS, **build_operation(method, config, endpoint, subject, params, directory)}
     if method == "targets":
         reply = exchange(endpoint, config["bearer"], "/targets", None)
@@ -498,6 +552,133 @@ def expire(_signal, _frame):
     raise TimeoutError("Gateway operation expired")
 
 
+def require_session(session):
+    if not matches(re.compile(r"[a-f0-9]{32}"), session) or session == "0" * 32:
+        raise ValueError("access denied")
+    # Only the fixed program is visible in argv. Session material travels over stdin.
+    query = {"ubus_rpc_session": session, "scope": "ubus", "object": "smart_upgrade",
+             "function": "build_artifact"}
+    program = ('let q = json(require("fs").stdin.read("all")); '
+               'print(require("ubus").connect().call("session", "access", q));')
+    result = subprocess.run(["/usr/bin/ucode", "-e", program], input=json.dumps(query).encode(),
+                            capture_output=True, timeout=3, check=False)
+    if result.returncode or strict_json(result.stdout).get("access") is not True:
+        raise ValueError("access denied")
+
+
+def receive_firmware(response, record, stream):
+    size = record["size_bytes"]
+    if (response.status != 200 or response.getheader("Content-Type") != "application/octet-stream"
+            or response.getheader("Content-Length") != str(size) or response.getheader("Transfer-Encoding")
+            or response.getheader("Content-Encoding", "identity") != "identity"
+            or response.getheader("X-Provenance-SHA256") != record["provenance_digest"]):
+        raise ValueError("unverified transfer")
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = response.read(min(64 * 1024, remaining))
+        if not chunk:
+            raise ValueError("incomplete transfer")
+        stream.write(chunk)
+        digest.update(chunk)
+        remaining -= len(chunk)
+    if digest.hexdigest() != record["sha256"]:
+        raise ValueError("digest mismatch")
+    stream.seek(0)
+
+
+def download_current(directory, staging, confirmation, session, output):
+    require_session(session)
+    config, endpoint = configuration(directory)
+    owner = [config["device_id"], *endpoint]
+
+    def current():
+        state = read_tracking(directory, owner)
+        entry = state["requests"].get(state["latest"])
+        if not entry or configuration(directory)[0] != config:
+            raise ValueError("tracking unavailable")
+        req = entry["request"]
+        path = "/builds/" + req["request_id"]
+        task = exchange(endpoint, config["bearer"], path, None)
+        build_reply(task, req)
+        record = exchange(endpoint, config["bearer"], path + "/artifacts", None)
+        result = artifact_reply(record, task, config, entry["confirmation"])
+        if result["confirmation"] != confirmation:
+            raise ValueError("stale selection")
+        expiry = datetime.fromisoformat(task["expires_at"].replace("Z", "+00:00")).timestamp()
+        return path, record, entry, expiry
+
+    path, record, entry, expiry = current()
+    folder = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(folder)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("private staging required")
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        space = os.fstatvfs(folder)
+        if record["size_bytes"] + 8 * 1024 * 1024 > space.f_bavail * space.f_frsize:
+            raise ValueError("insufficient staging space")
+        with tempfile.TemporaryFile(dir=staging) as stream:
+            connection = https_connection(endpoint)
+            try:
+                connection.request("GET", path + "/artifacts/content", headers={
+                    "Authorization": "Bearer " + config["bearer"],
+                    "X-Provenance-SHA256": record["provenance_digest"],
+                })
+                receive_firmware(connection.getresponse(), record, stream)
+            finally:
+                connection.close()
+            if current() != (path, record, entry, expiry):
+                raise ValueError("task changed")
+            require_session(session)
+            headers = ("Content-Type: application/octet-stream\r\nCache-Control: no-store\r\n"
+                       "X-Content-Type-Options: nosniff\r\n"
+                       f'Content-Disposition: attachment; filename="{record["filename"]}"\r\n'
+                       f'Content-Length: {record["size_bytes"]}\r\n\r\n')
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(os.path.join(directory, "build-requests.lock"), flags), "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                state = read_tracking(directory, owner)
+                if (state["latest"] != entry["request"]["request_id"] or state["requests"][state["latest"]] != entry
+                        or configuration(directory)[0] != config or time.time() >= expiry):
+                    raise ValueError("task changed")
+                try:
+                    output.write(headers.encode("ascii"))
+                    output.flush()
+                except OSError:
+                    return
+            try:
+                shutil.copyfileobj(stream, output, length=64 * 1024)
+                output.flush()
+            except OSError:
+                # Headers may have reached the browser; a short Content-Length transfer must fail.
+                return
+    finally:
+        os.close(folder)
+
+
+def artifact_cgi():
+    signal.signal(signal.SIGALRM, expire)
+    signal.alarm(ARTIFACT_DEADLINE)
+    try:
+        if (os.environ.get("REQUEST_METHOD") != "POST" or os.environ.get("QUERY_STRING")
+                or os.environ.get("CONTENT_TYPE") != "application/x-www-form-urlencoded"):
+            raise ValueError("invalid request")
+        length = int(os.environ.get("CONTENT_LENGTH", "0"))
+        if not 0 < length <= 160:
+            raise ValueError("invalid request")
+        raw = sys.stdin.buffer.read(length)
+        params = parse_qs(raw.decode("ascii"), strict_parsing=True, max_num_fields=2)
+        if (len(raw) != length or set(params) != {"sessionid", "confirmation"}
+                or not matches(HEX, params["confirmation"][0])):
+            raise ValueError("invalid request")
+        download_current(DIRECTORY, STAGING, params["confirmation"][0], params["sessionid"][0], sys.stdout.buffer)
+    except (ValueError, OSError, Unavailable, RecursionError, subprocess.SubprocessError, http.client.HTTPException):
+        sys.stdout.buffer.write(b"Status: 403 Forbidden\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n")
+    finally:
+        signal.alarm(0)
+
+
 def main():
     signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, DEADLINE)
@@ -506,7 +687,7 @@ def main():
         subject = dict(zip(("snapshot_id", "scan_generation", "snapshot_sha256"), sys.argv[2:]))
         raw = sys.stdin.buffer.read(2049)
         if len(raw) > 2048 or (method, len(sys.argv)) not in {
-            ("targets", 2), ("analyze", 5), ("build_status", 2), ("build_logs", 2),
+            ("targets", 2), ("analyze", 5), ("build_status", 2), ("build_logs", 2), ("build_artifact", 2),
             ("build_candidate", 5), ("build_submit", 5),
         }:
             raise Unavailable("INVALID_REQUEST")
@@ -521,4 +702,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["artifact-cgi"]:
+        artifact_cgi()
+    else:
+        main()

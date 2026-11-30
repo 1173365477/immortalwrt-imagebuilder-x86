@@ -61,8 +61,17 @@ class ArtifactResponse(BaseModel):
     filename: str
     sha256: str
     size_bytes: int
-    github_run_id: int
-    github_run_attempt: int
+    github_run_id: int = Field(strict=True, gt=0)
+    github_run_attempt: int = Field(strict=True, gt=0)
+    # Legacy verified records lack the provenance pin and remain metadata-only.
+    device_id: str | None = None
+    internal_task_id: str | None = None
+    build_input_id: str | None = None
+    build_input_digest: str | None = None
+    evidence_commit_sha: str | None = None
+    trusted_code_commit_sha: str | None = None
+    provenance_digest: str | None = Field(default=None, pattern=SHA256_PATTERN)
+    dispatch_allowed: Literal[False] = False
     verified: Literal[True] = True
     flash_ready: Literal[False] = False
 

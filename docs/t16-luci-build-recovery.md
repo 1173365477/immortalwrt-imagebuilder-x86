@@ -91,3 +91,43 @@ Tests do not provision production handoffs or grants, modify a router, or run a
 real dispatch or firmware build. Full SDK compilation, a target-device rpcd
 permission check and production provisioning remain deployment validation.
 Artifact delivery remains outside this scope.
+
+## Querying and downloading verified firmware
+
+The read ACL grants the parameterless `smart_upgrade.build_artifact` operation.
+The helper resolves the latest entry in the private request journal, compares
+the full immutable request against the authenticated Gateway task, and checks
+the device, internal task, positive integer Run/Attempt, trusted code commit,
+evidence commit and Build Input against the verified artifact record.
+LuCI displays the verified filename, byte count and SHA256. A new status
+lookup, submission or artifact lookup invalidates the prior selection. The view
+also checks an opaque attempt reference and the remaining task lifetime.
+A refresh only performs queries.
+
+An explicit click posts a small form to the fixed same-origin
+`/cgi-bin/smart-upgrade-artifact`. Its only fields are the LuCI session ID
+and a confirmation digest of the current tracking reference and verified
+record. The digest pins the selection. The CGI checks the live session's
+ubus read access to `smart_upgrade.build_artifact` before contacting the
+Gateway and again before sending the attachment. Keep the LuCI session
+and form bodies out of access logs. The Gateway device credential stays
+in the server-side HTTPS helper.
+
+Provision a dedicated disk-backed `/mnt/smart-upgrade-delivery` directory,
+owned by the CGI user with mode 0700, under an administrator-controlled
+parent. The package does not create mounts or choose a router partition.
+Without suitable staging, the query can succeed while download fails closed.
+A nonblocking directory lock admits one download at a time. The maximum
+file size is 256 MiB, with at least 8 MiB reserved free space. Each download
+uses an anonymous temporary file, 64 KiB reads, exact Content-Length and
+SHA256 validation. The helper rechecks the task, record and session before
+sending headers and streams the same open descriptor to the browser.
+CGI has a 120-second total deadline including output. A client interruption
+can leave a partial attachment, which fails the advertised size/digest.
+No archive, internal path or bearer is returned. Both public safety flags
+remain false.
+
+Deployment acceptance still needs the complete SDK package install, native
+uhttpd CGI execution, rpcd session ACLs, HTTPS configuration and realistic
+disk space, rate limits and timeout settings. Automated coverage uses
+fixtures and Mock GitHub. No download authorizes installation.

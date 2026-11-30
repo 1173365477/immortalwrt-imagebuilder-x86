@@ -280,6 +280,8 @@ class GitHubRESTClient:
                      run_attempt: int) -> ArtifactDownload:
         self._fixed(repository)
         run = self.get_run(token, repository, run_id)
+        if (run.run_id != run_id or run.run_attempt != run_attempt or run.repository != repository):
+            raise GatewayError(ErrorCode.RUN_IDENTITY_MISMATCH, 409)
         expected = f"gateway-{run.external_task_id}-{run.build_input_digest}-{run_attempt}"
         result = self.transport.request(
             "GET", f"{self._base}/actions/runs/{int(run_id)}/artifacts", token,
@@ -295,7 +297,7 @@ class GitHubRESTClient:
         bound_run = run_value.get("id") if isinstance(run_value, dict) else None
         url = artifact.get("archive_download_url")
         parsed = urlparse(url) if isinstance(url, str) else None
-        if (bound_run != run_id or parsed is None or parsed.scheme != "https"
+        if (type(bound_run) is not int or bound_run != run_id or parsed is None or parsed.scheme != "https"
                 or parsed.hostname != "api.github.com"
                 or not parsed.path.startswith(self._base + "/actions/artifacts/")):
             raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
@@ -358,7 +360,8 @@ def validate_run(run: WorkflowRun, intent: DispatchIntent) -> None:
         run.run_id, run.run_attempt, run.workflow_id, run.event, run.head_sha,
         run.dispatch_ref, run.external_task_id, run.build_input_digest,
     )
-    if actual != expected or run.repository == "":
+    if (any(type(value) is not int or value <= 0 for value in (*actual[:2], *expected[:2]))
+            or actual != expected or run.repository == ""):
         raise GatewayError(ErrorCode.RUN_IDENTITY_MISMATCH, 409)
 
 
@@ -403,7 +406,7 @@ class LogLimits:
     output_lines: int = 1000
 
 
-def _sanitize_line(source: str, private_values: tuple[str, ...]) -> str:
+def redact_log_line(source: str, private_values: tuple[str, ...]) -> str:
     line = _CONTROL.sub("", source.replace("\t", " "))
     for value in private_values:
         if value:
@@ -448,7 +451,7 @@ def sanitize_log_archive(raw: bytes, *, limits: LogLimits = LogLimits(), private
                     raise ValueError("binary log")
                 text = content.decode("utf-8", errors="strict")
                 for source in text.splitlines():
-                    line = _sanitize_line(source, private_values)
+                    line = redact_log_line(source, private_values)
                     if len(line) > _MAX_LOG_LINE:
                         line = line[:_MAX_LOG_LINE]
                         truncated = True

@@ -295,6 +295,29 @@ flag, with `device_id`, `request_id`, `internal_task_id`, `github_run_id`, and
 `dispatch_allowed=false` and `flash_ready=false`. Both routes use the
 authenticated device namespace.
 
+New artifact metadata also pins the exact provenance digest, authenticated
+device, internal task, evidence and trusted code commits, and Build Input
+ID/digest. Verified records live in SQLite. Task access ends at task expiry
+(default seven days). ZIPs and extracted firmware have no durable Gateway
+cache. Older metadata without a provenance pin can still be queried. Its
+download is unavailable.
+
+`GET /builds/{request_id}/artifacts/content` requires the device Bearer and
+the exact metadata pin in `X-Provenance-SHA256`. The Gateway checks the
+successful current Run/Attempt, fetches the bound archive again, validates
+every provenance binding and compares the resulting record with the first
+verification. It writes firmware bytes to a private temporary descriptor
+while hashing them. It rechecks the Run, credential and task before returning
+that descriptor as an octet stream (Content-Length, provenance pin, no-store).
+A changed upstream archive is usable only if the complete verified record and
+firmware bytes still match. Byte and metadata reads share device isolation,
+rate limits and the usual expiry/authorization errors. Missing or changed
+evidence returns a stable rejection. Verification uses the existing two
+artifact workers by default, 256 MiB archive, 1 GiB expanded, 256 members,
+200:1 expansion and 1 MiB provenance limits. Active binary responses are
+limited to the external-worker count (default four) and 120 seconds per stream.
+Provide private, adequately provisioned Gateway temporary storage.
+
 The production GitHub transport, App private-key issuer, TLS/reverse-proxy
 deployment, and protected evidence-ref admission process are deployment
 dependencies. The checked-in implementation uses protocols and controlled

@@ -1153,9 +1153,25 @@ def test_api_dispatch_artifact_logs_and_device_isolation(tmp_path):
         task = app.state.store.transition_task(task.internal_task_id, TaskStatus.VERIFYING_ARTIFACT, allow_t14b=True)
         intent = app.state.store.get_dispatch_intent(task.internal_task_id)
         api.artifact = artifact_zip(task, intent)
+        api.runs = [api.run(status="completed", conclusion="success")]
         artifact = client.get("/builds/request-001/artifacts", headers=headers_a)
         assert artifact.status_code == 200
         assert artifact.json()["flash_ready"] is False
+        pin = {"X-Provenance-SHA256": artifact.json()["provenance_digest"]}
+        content = "/builds/request-001/artifacts/content"
+        assert client.get(content, headers=headers_b | pin).status_code == 404
+        assert client.get(content, headers=headers_a | {"X-Provenance-SHA256": "0" * 64}).status_code == 409
+        ok = client.get(content, headers=headers_a | pin)
+        assert ok.content == b"firmware" and ok.headers["x-provenance-sha256"] == pin["X-Provenance-SHA256"]
+        assert client.get("/builds/other/artifacts/content", headers=headers_a | pin).status_code == 404
+        api.runs = [api.run(status="completed", conclusion="success", run_attempt=True)]
+        reads = api.artifact_download_calls
+        assert client.get(content, headers=headers_a | pin).status_code == 409
+        assert api.artifact_download_calls == reads
+        api.runs = [api.run(status="completed", conclusion="success")]
+        store.revoke_credential(token_a.split(".")[0])
+        assert client.get(content, headers=headers_a | pin).status_code == 401
+        assert api.dispatch_calls == 1
 
 
 def test_gateway_rejects_mismatched_t14b_service_identity(tmp_path):

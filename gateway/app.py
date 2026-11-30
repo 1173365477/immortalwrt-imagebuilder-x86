@@ -70,6 +70,30 @@ class GatewaySettings:
         )
 
 
+class VerifiedFileResponse(Response):
+    """Keep the private verified descriptor and a transfer slot until disconnect/end."""
+
+    def __init__(self, stream, record, slots):
+        self.stream = stream
+        self.slots = slots
+        super().__init__(media_type="application/octet-stream", headers={
+            "Content-Length": str(record["size_bytes"]), "Cache-Control": "no-store",
+            "X-Provenance-SHA256": record["provenance_digest"],
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    async def __call__(self, scope, receive, send):
+        try:
+            async with asyncio.timeout(120):
+                await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
+                while chunk := await run_in_threadpool(self.stream.read, 64 * 1024):
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await send({"type": "http.response.body", "body": b""})
+        finally:
+            self.stream.close()
+            self.slots.release()
+
+
 class BodySizeLimitMiddleware:
     """Buffer a bounded request body before any route or validation code sees it."""
 
@@ -579,7 +603,7 @@ def create_app(
 
     @app.get("/builds/{request_id}/artifacts", response_model=ArtifactResponse)
     async def get_artifact(
-        request_id: str = ApiPath(pattern=REQUEST_PATTERN, min_length=1, max_length=128),
+        request: Request, request_id: str = ApiPath(pattern=REQUEST_PATTERN, min_length=1, max_length=128),
         identity: DeviceIdentity = Depends(authenticate),
     ) -> ArtifactResponse:
         apply_rate_limit(identity, "GET:/builds/artifacts")
@@ -589,7 +613,42 @@ def create_app(
         raw = store.get_verified_artifact(task.internal_task_id)
         if raw is None:
             raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
-        return ArtifactResponse.model_validate_json(raw)
+        record = ArtifactResponse.model_validate_json(raw)
+        if record.provenance_digest:
+            if not t14b_service:
+                raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+            await run_external(t14b_service.check_artifact_binding, task, record.model_dump())
+            authenticate(request, request.headers.get("authorization"))
+            store.get_task(identity.device_id, request_id)
+        return record
+
+    delivery_slots = asyncio.Semaphore(settings.external_workers)
+
+    @app.get("/builds/{request_id}/artifacts/content", response_class=Response)
+    async def download_artifact(
+        request: Request, request_id: str = ApiPath(pattern=REQUEST_PATTERN, max_length=128),
+        pin: str = Header(alias="X-Provenance-SHA256", pattern=r"^[a-f0-9]{64}$"),
+        identity: DeviceIdentity = Depends(authenticate),
+    ):
+        apply_rate_limit(identity, "GET:/builds/artifacts/content")
+        task = store.get_task(identity.device_id, request_id)
+        if not t14b_service:
+            raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+        if delivery_slots.locked():
+            raise GatewayError(ErrorCode.UPSTREAM_UNAVAILABLE, 503)
+        await delivery_slots.acquire()
+        stream = None
+        try:
+            stream, record = await run_external(t14b_service.prepare_download, task, pin)
+            if (authenticate(request, request.headers.get("authorization")) != identity
+                    or store.get_task(identity.device_id, request_id) != task):
+                raise GatewayError(ErrorCode.ARTIFACT_UNVERIFIED, 409)
+            return VerifiedFileResponse(stream, record, delivery_slots)
+        except BaseException:
+            if stream is not None:
+                stream.close()
+            delivery_slots.release()
+            raise
 
     @app.get("/builds/{request_id}/logs", response_model=LogResponse)
     async def get_logs(
