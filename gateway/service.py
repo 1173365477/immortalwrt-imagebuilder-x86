@@ -325,7 +325,7 @@ class T14BService:
         )
         lines, truncated = sanitize_log_archive(raw, private_values=(token,))
         return LogResponse(
-            request_id=task.request_id, internal_task_id=task.internal_task_id,
+            device_id=task.device_id, request_id=task.request_id, internal_task_id=task.internal_task_id,
             github_run_id=intent.github_run_id, github_run_attempt=intent.github_run_attempt,
             lines=lines, truncated=truncated,
         )

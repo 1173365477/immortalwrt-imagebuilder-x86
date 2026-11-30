@@ -1143,7 +1143,7 @@ def test_api_dispatch_artifact_logs_and_device_isolation(tmp_path):
         logs = client.get("/builds/request-001/logs", headers=headers_a).json()
         assert "secret" not in json.dumps(logs).lower()
         assert logs == {
-            "request_id": "request-001", "internal_task_id": created.json()["internal_task_id"],
+            "device_id": "router-a", "request_id": "request-001", "internal_task_id": created.json()["internal_task_id"],
             "github_run_id": 101, "github_run_attempt": 1,
             "lines": ["build ok", "Authorization=[REDACTED]"], "truncated": False,
             "dispatch_allowed": False, "flash_ready": False,

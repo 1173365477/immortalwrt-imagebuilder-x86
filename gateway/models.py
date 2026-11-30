@@ -70,6 +70,7 @@ class ArtifactResponse(BaseModel):
 class LogResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    device_id: str
     request_id: str
     internal_task_id: str
     github_run_id: int = Field(gt=0)

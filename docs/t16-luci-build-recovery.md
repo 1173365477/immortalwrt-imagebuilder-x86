@@ -72,10 +72,10 @@ Public render and RPC states retain `flash_ready=false` and
 
 An explicit log refresh reads the tracked task over HTTPS and checks the
 complete immutable request. The helper requires a bound Run ID and Attempt,
-then compares the log response against that task's request ID, internal task
-ID, Run ID and Attempt. It rechecks the local tracking entry and Gateway
-configuration before returning. The browser sends no identity parameters and
-renders only the returned lines as text. Starting a newer log or task status
+then compares the log response against the configured device and that task's
+request ID, internal task ID, Run ID and Attempt. It rechecks the local
+tracking entry and Gateway configuration before returning. The browser sends
+no identity parameters and renders only the returned lines as text. Starting a newer log or task status
 query invalidates older log results.
 
 The Gateway limits redacted output to 1,000 lines and 64 KiB of text and

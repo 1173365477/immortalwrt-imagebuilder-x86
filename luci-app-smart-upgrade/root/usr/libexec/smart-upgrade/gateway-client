@@ -335,15 +335,16 @@ def build_reply(reply, request):
     return {"status": reply["status"]}
 
 
-def build_log_reply(reply, task, bearer):
+def build_log_reply(reply, task, config):
     identity = ("request_id", "internal_task_id", "github_run_id", "github_run_attempt")
     lines = reply.get("lines")
     if (any(reply.get(key) is not False for key in FLAGS)
+            or reply.get("device_id") != config["device_id"]
             or any(type(reply.get(key)) is not type(task[key]) or reply[key] != task[key] for key in identity)
             or type(reply.get("truncated")) is not bool
             or not isinstance(lines, list) or len(lines) > MAX_LOG_LINES
             or any(not isinstance(line, str) or len(line) > 1000 or LOG_CONTROL.search(line)
-                   or bearer in line for line in lines)
+                   or config["bearer"] in line for line in lines)
             or sum(len(line.encode("utf-8")) for line in lines) > MAX_LOG_TEXT):
         raise Unavailable("GATEWAY_RESPONSE_INVALID")
     visible = []
@@ -374,7 +375,7 @@ def build_operation(method, config, endpoint, subject, params, directory):
                    for key in ("github_run_id", "github_run_attempt")):
                 raise Unavailable("BUILD_LOGS_UNAVAILABLE")
             reply = exchange(endpoint, config["bearer"], path + "/logs", None)
-            result = build_log_reply(reply, task, config["bearer"])
+            result = build_log_reply(reply, task, config)
         current = read_tracking(directory, owner)
         if (current["latest"] != state["latest"] or current["requests"].get(state["latest"]) != entry
                 or read_private(directory, "gateway.json") != config):

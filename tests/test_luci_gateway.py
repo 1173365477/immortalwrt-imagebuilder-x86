@@ -825,7 +825,7 @@ def test_build_logs_are_bound_read_only_and_redacted(client, build_environment):
     assert calls == [("/builds/request-001", None)]
 
 
-@pytest.mark.parametrize("defect", ["task", "run", "attempt", "missing_attempt", "unbound_status", "lines",
+@pytest.mark.parametrize("defect", ["device", "task", "run", "attempt", "missing_attempt", "unbound_status", "lines",
                                    "bytes", "controls", "credential", "changed_task", "display_truncation"])
 def test_build_logs_reject_unbound_replies_and_cap_display(client, build_environment, monkeypatch, defect):
     from test_gateway_t14b import WORKFLOW
@@ -839,7 +839,9 @@ def test_build_logs_reject_unbound_replies_and_cap_display(client, build_environ
     def log_exchange(endpoint, bearer, path, data):
         result = exchange(endpoint, bearer, path, data)
         if path.endswith("/logs"):
-            if defect == "task":
+            if defect == "device":
+                result["device_id"] = "router-b"
+            elif defect == "task":
                 result["internal_task_id"] = "00000000-0000-0000-0000-000000000000"
             elif defect == "run":
                 result["github_run_id"] += 1

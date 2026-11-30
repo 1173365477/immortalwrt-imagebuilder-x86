@@ -290,8 +290,8 @@ already verified artifact: request, filename, recomputed SHA256/size, run ID,
 attempt, `verified=true`, and `flash_ready=false`. It does not expose an
 unverified archive or router filesystem path. `GET /builds/{request_id}/logs`
 returns bounded, control-character-cleaned, redacted lines and a truncation
-flag, with `request_id`, `internal_task_id`, `github_run_id`, and
-`github_run_attempt` from the verified task binding. The log response has
+flag, with `device_id`, `request_id`, `internal_task_id`, `github_run_id`, and
+`github_run_attempt` from the authenticated task binding. The log response has
 `dispatch_allowed=false` and `flash_ready=false`. Both routes use the
 authenticated device namespace.
 
