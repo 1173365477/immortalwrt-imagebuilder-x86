@@ -41,14 +41,22 @@ class LocalRepositoryFetcher:
 class EvidenceResolver:
     def __init__(self, fetcher: CommitFetcher, *, repository: str,
                  max_files: int = 4096, max_total_bytes: int = 128 * 1024 * 1024,
-                 verifier_timeout_seconds: float = 30.0):
+                 verifier_timeout_seconds: float = 30.0, approved_code_sha: str | None = None):
         self.fetcher = fetcher
         self.repository = repository
         self.max_files = max_files
         self.max_total_bytes = max_total_bytes
         self.verifier_timeout_seconds = verifier_timeout_seconds
+        self.approved_code_sha = approved_code_sha
 
     def verify(self, request: BuildRequest) -> EvidenceVerdict:
+        return self._verify(request, self.approved_code_sha, admission=False)
+
+    def verify_admission(self, request: BuildRequest, approved_code_sha: str) -> EvidenceVerdict:
+        return self._verify(request, approved_code_sha, admission=True)
+
+    def _verify(self, request: BuildRequest, approved_code_sha: str | None,
+                *, admission: bool) -> EvidenceVerdict:
         if request.repository != self.repository:
             return EvidenceVerdict(False, ErrorCode.INVALID_REPOSITORY, "repository mismatch")
         try:
@@ -57,7 +65,8 @@ class EvidenceResolver:
                 self.fetcher.checkout(self.repository, request.evidence_commit_sha, checkout)
                 self._validate_tree(checkout)
                 return CommitBoundT13Verifier(
-                    checkout, self.repository, self.verifier_timeout_seconds
+                    checkout, self.repository, self.verifier_timeout_seconds,
+                    approved_code_sha=approved_code_sha, admission=admission,
                 ).verify(request)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return EvidenceVerdict(

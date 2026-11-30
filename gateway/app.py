@@ -490,6 +490,11 @@ def create_app(
         apply_rate_limit(identity, "POST:/builds")
         if build_request.repository != settings.trusted_repository:
             raise GatewayError(ErrorCode.INVALID_REPOSITORY, 400)
+        admission = None
+        if settings.dispatch_enabled:
+            admission = await run_in_threadpool(
+                store.admitted_build_verdict, identity.device_id, build_request,
+            )
         task, created = store.create_or_get_task(
             identity.device_id,
             build_request,
@@ -499,7 +504,7 @@ def create_app(
         if created:
             task = store.transition_task(task.internal_task_id, TaskStatus.VALIDATING)
             try:
-                verdict = await verify_with_bounded_workers(build_request)
+                verdict = admission or await verify_with_bounded_workers(build_request)
             except TimeoutError:
                 task = store.transition_task(
                     task.internal_task_id,
@@ -526,17 +531,15 @@ def create_app(
                         # Persist only a stable, non-sensitive classification.
                         failure_detail=f"evidence verifier returned {verdict.failure_code.value}",
                     )
-            if task.status == TaskStatus.VALIDATED and settings.dispatch_enabled:
-                if t14b_service is None:
-                    task = store.transition_task(
-                        task.internal_task_id, TaskStatus.FAILED,
-                        failure_code=ErrorCode.DISPATCH_DISABLED,
-                    )
-                else:
-                    task = await run_external(t14b_service.dispatch, task, verdict)
-            response.status_code = 201
-        else:
-            response.status_code = 200
+        if task.status == TaskStatus.VALIDATED and settings.dispatch_enabled:
+            if t14b_service is None:
+                task = store.transition_task(
+                    task.internal_task_id, TaskStatus.FAILED,
+                    failure_code=ErrorCode.DISPATCH_DISABLED,
+                )
+            else:
+                task = await run_external(t14b_service.dispatch, task, admission)
+        response.status_code = 201 if created else 200
         audit(
             "build_request",
             request_id=task.request_id,

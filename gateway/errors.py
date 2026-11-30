@@ -27,6 +27,7 @@ class ErrorCode(StrEnum):
     INTERNAL_ERROR = "INTERNAL_ERROR"
     TLS_REQUIRED = "TLS_REQUIRED"
     REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE"
+    DISPATCH_NOT_AUTHORIZED = "DISPATCH_NOT_AUTHORIZED"
     DISPATCH_DISABLED = "DISPATCH_DISABLED"
     DISPATCH_UNKNOWN = "DISPATCH_UNKNOWN"
     UPSTREAM_UNAVAILABLE = "UPSTREAM_UNAVAILABLE"
@@ -56,6 +57,7 @@ PUBLIC_MESSAGES = {
     ErrorCode.INTERNAL_ERROR: "The request could not be completed.",
     ErrorCode.TLS_REQUIRED: "HTTPS is required.",
     ErrorCode.REQUEST_TOO_LARGE: "The request body is too large.",
+    ErrorCode.DISPATCH_NOT_AUTHORIZED: "No active authorization permits this dispatch.",
     ErrorCode.DISPATCH_DISABLED: "Build dispatch is disabled.",
     ErrorCode.DISPATCH_UNKNOWN: "The dispatch result requires reconciliation.",
     ErrorCode.UPSTREAM_UNAVAILABLE: "The upstream service is unavailable.",

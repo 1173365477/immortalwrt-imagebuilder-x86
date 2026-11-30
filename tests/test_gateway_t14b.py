@@ -11,7 +11,7 @@ import time
 import tracemalloc
 import warnings
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,8 @@ import gateway.database as gateway_database
 from gateway.app import GatewaySettings, create_app
 from gateway.database import GatewayStore
 from gateway.errors import ErrorCode, GatewayError
-from gateway.evidence import EvidenceVerdict
+from gateway.build_admission import BuildAdmissionService
+from gateway.evidence import AdmissionEvidence, EvidenceVerdict
 from gateway.github import (
     API_VERSION, ArtifactDownload, DispatchResponse, GitHubAppTokenProvider,
     GitHubRESTClient, GitHubRateLimited, GitHubTransientError, HTTPResult,
@@ -59,6 +60,7 @@ class Issuer:
 class MockGitHub:
     def __init__(self):
         self.ref_sha = EVIDENCE
+        self.code_sha = CODE
         self.dispatch_calls = 0
         self.response = DispatchResponse(101)
         self.raise_after_dispatch = False
@@ -93,12 +95,12 @@ class MockGitHub:
         assert inputs["snapshot_ref"] == f"evidence/requests/{inputs['request_id']}"
         assert inputs["target_version"] == "25.12.2"
         assert inputs["strict_mode"] is True
-        assert inputs["trusted_code_commit_sha"] == CODE
+        assert inputs["trusted_code_commit_sha"] == self.code_sha
         self.last_external_task_id = inputs["gateway_task_id"]
         self.last_dispatch_ref = dispatch_ref
         self.last_digest = inputs["build_input_digest"]
         run_id = self.response.run_id or 101
-        run = self.run(run_id=run_id)
+        run = self.run(run_id=run_id, head_sha=self.ref_sha)
         self.runs = [item for item in self.runs if item.run_id != run_id]
         self.runs.append(run)
         if self.raise_after_dispatch:
@@ -158,9 +160,57 @@ def request(*, request_id="request-001", digest=DIGEST):
     )
 
 
+def record_mock_receipt(store, identity, fields, expires):
+    result = {
+        **{key: fields[key] for key in ("snapshot_id", "snapshot_sha256", "scan_generation",
+                                        "plan_id", "plan_digest", "resolution_digest")},
+        "status": "eligible", "blockers": [], "expires_at": expires,
+        "dispatch_allowed": False, "flash_ready": False,
+    }
+    return store.record_analysis(identity, {
+        "internal_contract": "t14-analysis-v1", "device_id": identity.device_id,
+        "official_index_digest": fields["official_index_digest"], "rules_digest": fields["rules_digest"],
+        "result": result,
+    }, expires, time.monotonic() + 10)
+
+
+def seed_mock_admission(store, device_id, build_request, *, token=None, grant=True):
+    token = token or store.issue_credential(device_id, ttl_seconds=14400)
+    identity = store.authenticate(token)
+    fields = {
+        "snapshot_id": "urn:sha256:" + "1" * 64,
+        "snapshot_sha256": "6" * 64,
+        "scan_generation": "1" * 64 + "-123-1",
+        "plan_id": "urn:sha256:" + "2" * 64,
+        "plan_digest": "2" * 64, "resolution_digest": "3" * 64,
+        "official_index_digest": "4" * 64, "rules_digest": "5" * 64,
+    }
+    expires = int(time.time()) + 10000
+    analysis_id = record_mock_receipt(store, identity, fields, expires)
+    facts = AdmissionEvidence(
+        device_id=device_id, analysis_id=analysis_id, workflow_id=WORKFLOW,
+        request_id=build_request.request_id, repository=build_request.repository,
+        build_input_id=build_request.build_input_id, build_input_digest=build_request.build_input_digest, **fields,
+    )
+
+    class FixtureAdmissionVerifier:
+        def verify_admission(self, candidate, approved_code_sha):
+            assert candidate == build_request and approved_code_sha == CODE
+            return replace(TrustedVerifier().verify(candidate), admission=facts)
+
+    admission = BuildAdmissionService(
+        store, FixtureAdmissionVerifier(), repository=REPOSITORY, approved_code_shas=frozenset({CODE}),
+    )
+    admission_id = admission.admit(identity, analysis_id, build_request, code_sha=CODE)
+    grant_id = admission.authorize(admission_id, workflow_id=WORKFLOW, expires_at=expires) if grant else None
+    return admission_id, grant_id
+
+
 def validated_task(store: GatewayStore, *, device_id="router-a", build_request=None):
+    build_request = build_request or request()
+    seed_mock_admission(store, device_id, build_request)
     task, _ = store.create_or_get_task(
-        device_id, build_request or request(), ttl_seconds=3600, task_quota=100
+        device_id, build_request, ttl_seconds=3600, task_quota=100
     )
     task = store.transition_task(task.internal_task_id, TaskStatus.VALIDATING)
     return store.transition_task(task.internal_task_id, TaskStatus.VALIDATED)
@@ -951,7 +1001,7 @@ def test_final_authorization_rechecks_expiry_after_sqlite_lock_wait(
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
-    store.claim_dispatch(intent.dispatch_intent_id, now=99)
+    store.claim_dispatch(intent.dispatch_intent_id)
     with store._connect() as connection:
         connection.execute(
             "UPDATE build_tasks SET expires_at=101 WHERE internal_task_id=?",
@@ -984,7 +1034,7 @@ def test_sqlite_lock_wait_expiry_prevents_mock_dispatch(tmp_path, monkeypatch):
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
-    claimed = store.claim_dispatch(intent.dispatch_intent_id, now=99)
+    claimed = store.claim_dispatch(intent.dispatch_intent_id)
     with store._connect() as connection:
         connection.execute(
             "UPDATE build_tasks SET expires_at=101 WHERE internal_task_id=?",
@@ -1014,7 +1064,7 @@ def test_sqlite_expiry_boundary_preserves_audit_and_terminal_state(
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
-    store.claim_dispatch(intent.dispatch_intent_id, now=99)
+    store.claim_dispatch(intent.dispatch_intent_id)
     with store._connect() as connection:
         connection.execute(
             "UPDATE build_tasks SET expires_at=101 WHERE internal_task_id=?",
@@ -1060,6 +1110,7 @@ def test_api_dispatch_artifact_logs_and_device_isolation(tmp_path):
     )
     app = create_app(settings, verifier=TrustedVerifier(), t14b_service=worker)
     token_a = app.state.store.issue_credential("router-a", ttl_seconds=3600)
+    seed_mock_admission(store, "router-a", request(), token=token_a)
     token_b = app.state.store.issue_credential("router-b", ttl_seconds=3600)
     headers_a = {"Authorization": f"Bearer {token_a}"}
     headers_b = {"Authorization": f"Bearer {token_b}"}
@@ -1111,6 +1162,7 @@ def test_twenty_concurrent_posts_create_one_intent_and_dispatch(tmp_path):
     )
     app = create_app(settings, verifier=TrustedVerifier(), t14b_service=worker)
     token = app.state.store.issue_credential("router-a", ttl_seconds=3600)
+    seed_mock_admission(store, "router-a", request(), token=token)
     headers = {"Authorization": f"Bearer {token}"}
 
     with TestClient(app, base_url="https://gateway.test") as client:
@@ -1288,6 +1340,7 @@ async def test_slow_github_transport_does_not_block_event_loop(tmp_path):
     )
     app = create_app(settings, verifier=TrustedVerifier(), t14b_service=worker)
     token = app.state.store.issue_credential("router-a", ttl_seconds=3600)
+    seed_mock_admission(store, "router-a", request(), token=token)
     headers = {"Authorization": f"Bearer {token}"}
     transport = httpx.ASGITransport(app=app)
     started = time.monotonic()
@@ -1327,6 +1380,7 @@ async def test_timed_out_dispatch_finishes_without_duplicate_dispatch(tmp_path):
     )
     app = create_app(settings, verifier=TrustedVerifier(), t14b_service=worker)
     token = app.state.store.issue_credential("router-a", ttl_seconds=3600)
+    seed_mock_admission(store, "router-a", request(), token=token)
     headers = {"Authorization": f"Bearer {token}"}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
