@@ -1132,7 +1132,7 @@ def test_package_and_menu_use_native_luci_install_contract():
     makefile = (APP / "Makefile").read_text(encoding="utf-8")
     assert "+luci-base +rpcd +jsonfilter" in makefile
     assert "$(TOPDIR)/feeds/luci/luci.mk" in makefile
-    assert "+python3-codecs" in makefile.split()
+    assert {"+coreutils-stat", "+python3-codecs"} <= set(makefile.split())
     assert "scripts/smart-upgrade-agent.sh" in makefile
     menu = json.loads(MENU.read_text(encoding="utf-8"))["admin/system/smart-upgrade"]
     assert menu["action"] == {"type": "view", "path": "smart-upgrade/overview"}
