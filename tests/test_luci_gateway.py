@@ -308,6 +308,26 @@ process.stdout.write(JSON.stringify(state.result && state.result.status));
     }) == {"match": "blocked", "out_of_order": "eligible"}.get(event)
 
 
+def test_view_loads_independent_session_permissions():
+    program = r"""
+const fs = require('fs'), assert = require('node:assert/strict');
+const rpc = {declare: spec => async (...args) => {
+  if (spec.method !== 'access') return {};
+  assert.equal(spec.object, 'session');
+  const [scope, object, method] = args;
+  assert.equal(scope, 'ubus');
+  assert.equal(object, 'smart_upgrade');
+  if (method === 'scan') return true;
+  if (method === 'analyze') return false;
+  if (method === 'build_submit') throw new Error('session expired');
+  throw new Error('unexpected permission');
+}};
+const view = new Function('rpc','view',fs.readFileSync(process.argv[2], 'utf8'))(rpc, {extend:x=>x});
+view.load().then(data => process.stdout.write(JSON.stringify(data.slice(4))));
+"""
+    assert run_node(program, {}) == [True, False, False]
+
+
 @pytest.mark.parametrize("event", ["match", "denied", "clock_slow", "clock_fast", "delayed",
                                    "status_denied", "status_unavailable", "late_after_denial"])
 def test_panel_shows_only_current_verified_results(event):
@@ -366,7 +386,7 @@ const view = new Function('rpc','model','remote','E','_','window','view','poll',
   {querySelector: () => true});
 for (const name of ['renderOverview', 'renderScanner', 'renderPackages', 'renderServicesAndStorage', 'renderReport'])
   view[name] = () => E('div', {});
-view.render([{}, {}, {}, {}]);
+view.render([{}, {}, {}, {}, true, true, true]);
 (async function() {
   await new Promise(resolve => setImmediate(resolve));
   const select = elements.find(el => el.tag === 'select'), buttons = elements.filter(el => el.tag === 'button');
@@ -755,7 +775,7 @@ function E(tag, attrs, text) {
   return node;
 }
 const panel = new Function('rpc','E','_',
-  source.slice(0, source.lastIndexOf('return view.extend(')) + 'return buildPanel();'
+  source.slice(0, source.lastIndexOf('return view.extend(')) + 'return buildPanel(true);'
 )(rpc, E, x=>x);
 (async function() {
   await new Promise(resolve => setImmediate(resolve));

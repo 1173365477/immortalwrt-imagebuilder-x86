@@ -204,7 +204,9 @@ open(path, 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False))
     jshn_data = tmp_path / "jshn.json"
     jshn = tmp_path / "jshn.sh"
     jshn.write_text(
-        f"""JSHN_CONTEXT=
+        f"""# Native jshn reads optional variables before initialization.
+: "$JSON_PREFIX"
+JSHN_CONTEXT=
 JSHN_DATA={shlex.quote(str(jshn_data))}.$$
 JSHN_HELPER={shlex.quote(str(helper))}
 json_init() {{ printf '%s' '{{}}' > "$JSHN_DATA"; JSHN_CONTEXT=; }}
@@ -342,7 +344,9 @@ def node_model(method, *args):
     source = MODEL.read_text(encoding="utf-8")
     program = (
         "const fs=require('fs');"
-        f"const model=(new Function({json.dumps(source)}))();"
+        "const baseclass={extend(methods) { class Model {} Object.assign(Model.prototype,methods); return Model; }};"
+        f"const Model=new Function('baseclass', {json.dumps(source)})(baseclass);"
+        "const model=new Model();"
         "const args=JSON.parse(fs.readFileSync(0,'utf8'));"
         f"process.stdout.write(JSON.stringify(model[{json.dumps(method)}](...args)));"
     )
@@ -1128,6 +1132,7 @@ def test_package_and_menu_use_native_luci_install_contract():
     makefile = (APP / "Makefile").read_text(encoding="utf-8")
     assert "+luci-base +rpcd +jsonfilter" in makefile
     assert "$(TOPDIR)/feeds/luci/luci.mk" in makefile
+    assert "+python3-codecs" in makefile.split()
     assert "scripts/smart-upgrade-agent.sh" in makefile
     menu = json.loads(MENU.read_text(encoding="utf-8"))["admin/system/smart-upgrade"]
     assert menu["action"] == {"type": "view", "path": "smart-upgrade/overview"}

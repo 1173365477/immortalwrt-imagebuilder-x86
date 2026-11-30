@@ -1,4 +1,5 @@
 'use strict';
+'require baseclass';
 
 function present(value) {
 	return value !== null && value !== undefined && value !== '' && value !== 'unknown';
@@ -141,7 +142,7 @@ function formatBytes(value) {
 	return (index ? value.toFixed(1) : String(value)) + ' ' + units[index];
 }
 
-return {
+return baseclass.extend({
 	display: display,
 	bindEvidence: bindEvidence,
 	overview: overview,
@@ -150,4 +151,4 @@ return {
 	services: serviceRows,
 	storage: storage,
 	formatBytes: formatBytes
-};
+});
