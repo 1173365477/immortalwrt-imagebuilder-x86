@@ -362,6 +362,8 @@ def test_rpc_lists_only_fixed_read_only_contract():
     assert json.loads(result.stdout) == {
         "status": {}, "scan": {}, "snapshot": {}, "plan": {}, "report": {},
         "targets": {}, "snapshot_identity": {},
+        "build_candidate": {}, "build_status": {},
+        "build_submit": {"confirmation": "string", "action": "string"},
         "analyze": {"target_ref": "string", "snapshot_id": "string",
                     "scan_generation": "string", "snapshot_sha256": "string"},
     }
@@ -1099,12 +1101,27 @@ def test_acl_separates_read_methods_from_scan_permission():
     acl = policy["luci-app-smart-upgrade"]
     assert acl["read"]["ubus"]["smart_upgrade"] == [
         "status", "snapshot", "plan", "report", "snapshot_identity", "targets",
+        "build_candidate", "build_status",
     ]
     assert acl["write"]["ubus"]["smart_upgrade"] == ["scan"]
     analysis = policy["luci-app-smart-upgrade-analysis"]
     assert "read" not in analysis
     assert analysis["write"] == {"ubus": {"smart_upgrade": ["analyze"]}}
     assert {key for key in analysis} == {"description", "write"}
+
+
+def test_build_submission_has_its_own_write_acl():
+    policy = json.loads(ACL.read_text(encoding="utf-8"))
+    groups = [
+        name for name, group in policy.items()
+        if "build_submit" in group.get("write", {}).get("ubus", {}).get("smart_upgrade", [])
+    ]
+    assert groups == ["luci-app-smart-upgrade-build"]
+    assert "read" not in policy[groups[0]]
+    assert all(
+        "build_submit" not in group.get("read", {}).get("ubus", {}).get("smart_upgrade", [])
+        for group in policy.values()
+    )
 
 
 def test_package_and_menu_use_native_luci_install_contract():
@@ -1117,7 +1134,7 @@ def test_package_and_menu_use_native_luci_install_contract():
     assert menu["depends"]["acl"] == ["luci-app-smart-upgrade"]
 
 
-def test_frontend_has_no_device_mutation_or_build_dispatch_rpc():
+def test_frontend_has_no_device_mutation_or_direct_dispatch():
     text = VIEW.read_text(encoding="utf-8")
     for method in ("status", "scan", "snapshot", "plan", "report"):
         assert f"method: '{method}'" in text
@@ -1177,3 +1194,36 @@ def test_remote_rpc_reads_verified_file_identity_and_rechecks_current_scan(rpc_h
     outcome = invoke("analyze", json.dumps(params))
     assert outcome["error_code"] == "SNAPSHOT_CHANGED"
     assert outcome["dispatch_allowed"] is outcome["flash_ready"] is False
+
+
+def test_build_rpc_retains_scan_identity_and_status_does_not_require_current_snapshot(rpc_harness):
+    import fcntl
+
+    state, _, _, _, env, invoke = rpc_harness
+    helper = state.parent / "build-gateway"
+    observed = state.parent / "gateway-arguments"
+    helper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\nfrom pathlib import Path\n"
+        f"Path({str(observed)!r}).write_text(json.dumps([sys.argv[1:], json.load(sys.stdin)]))\n"
+        "print(json.dumps({'available':True, 'flash_ready':False, 'dispatch_allowed':False}))\n"
+    )
+    helper.chmod(0o700)
+    env["SMART_UPGRADE_GATEWAY_CLIENT"] = str(helper)
+    assert invoke("build_status")["available"]
+    assert json.loads(observed.read_text()) == [["build_status"], {}]
+    assert invoke("build_candidate")["error_code"] == "SNAPSHOT_UNVERIFIED"
+    assert invoke("scan")["scan_status"] == "partial"
+    identity = invoke("snapshot_identity")
+    expected = [identity[key] for key in ("snapshot_id", "scan_generation", "snapshot_sha256")]
+    assert invoke("build_candidate")["available"]
+    assert json.loads(observed.read_text()) == [["build_candidate", *expected], {}]
+    body = {"confirmation": "a" * 64, "action": "submit"}
+    assert invoke("build_submit", json.dumps(body))["available"]
+    assert json.loads(observed.read_text()) == [["build_submit", *expected], body]
+    with (state / "scan.acquire.mutex").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert invoke("build_submit", json.dumps(body))["error_code"] == "SCAN_BUSY"
+    (state / "current-snapshot").unlink()
+    assert invoke("build_submit", json.dumps(body))["error_code"] == "SNAPSHOT_UNVERIFIED"
+    assert invoke("build_status")["available"]

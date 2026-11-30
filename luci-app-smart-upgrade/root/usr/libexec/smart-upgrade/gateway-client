@@ -1,7 +1,9 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-2.0-only
-"""Server-only transport for the two Smart Upgrade Gateway readout methods."""
+"""Server-only transport and build request recovery for Smart Upgrade."""
 
+import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -10,6 +12,7 @@ import signal
 import ssl
 import stat
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -17,6 +20,19 @@ DIRECTORY = "/etc/smart-upgrade"
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 MAX_REPLY = 32 * 1024
 DEADLINE = 15
+BUILD_STATE = "build-requests.json"
+MAX_TRACKED = 32
+MAX_STATE = 64 * 1024
+BUILD_FIELDS = {"request_id", "build_input_id", "build_input_digest", "repository", "evidence_commit_sha"}
+BUILD_STATUSES = {
+    "RECEIVED", "VALIDATING", "VALIDATED", "BLOCKED", "FAILED", "DISPATCH_PENDING",
+    "DISPATCHING", "DISPATCH_UNKNOWN", "QUEUED", "RUNNING", "VERIFYING_ARTIFACT",
+    "SUCCEEDED", "BUILD_FAILED", "ARTIFACT_FAILED",
+}
+REQUEST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+COMMIT = re.compile(r"[a-f0-9]{40}")
+TASK_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 FLAGS = {"dispatch_allowed": False, "flash_ready": False}
 HEX = re.compile(r"[a-f0-9]{64}")
 REF = re.compile(r"[a-f0-9]{48}")
@@ -33,6 +49,13 @@ BLOCKERS = {
 RISK = {"same_physical_disk", "different_physical_disk", "unknown"}
 COUNTS = {"installed", "keep", "replace", "skip", "review", "block"}
 MESSAGES = {
+    "BUILD_HANDOFF_UNAVAILABLE": "No current admitted build request is available",
+    "BUILD_REQUEST_CONFLICT": "The stored build request does not match the current handoff",
+    "BUILD_TRACKING_UNAVAILABLE": "Build request tracking is unavailable",
+    "BUILD_TRACKING_BUSY": "A build submission is already in progress",
+    "BUILD_NOT_TRACKED": "No build request has been recorded",
+    "BUILD_ALREADY_TRACKED": "The build request is already recorded",
+    "BUILD_TASK_NOT_FOUND": "The Gateway has not confirmed the recorded task",
     "INVALID_REQUEST": "Invalid Gateway RPC parameters",
     "GATEWAY_UNAVAILABLE": "Gateway is unavailable",
     "GATEWAY_POLICY": "Gateway rejected the request",
@@ -65,7 +88,7 @@ def strict_json(raw):
     return obj
 
 
-def read_private(directory, name):
+def read_private(directory, name, limit=4096):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     folder = os.open(directory, flags | os.O_DIRECTORY)
     try:
@@ -76,10 +99,10 @@ def read_private(directory, name):
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}
-                    or info.st_size > 4096):
+                    or info.st_size > limit):
                 raise ValueError("invalid private file")
-            raw = stream.read(4097)
-            if len(raw) > 4096:
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
                 raise ValueError("private file exceeds limit")
             return strict_json(raw)
     finally:
@@ -130,7 +153,12 @@ def exchange(endpoint, bearer, path, data):
             headers["Content-Type"] = "application/json"
             connection.request("POST", path, body=json.dumps(data), headers=headers)
         response = connection.getresponse()
-        if response.status != 200:
+        accepted = (200, 201) if path == "/builds" else (200,)
+        if response.status not in accepted:
+            if response.status == 404 and path.startswith("/builds/"):
+                raise Unavailable("BUILD_TASK_NOT_FOUND")
+            if response.status == 409 and path == "/builds":
+                raise Unavailable("BUILD_REQUEST_CONFLICT")
             if path == "/analysis" and response.status in {404, 409, 410}:
                 raise Unavailable("TARGET_EVIDENCE_UNAVAILABLE")
             if response.status in {401, 403}:
@@ -219,6 +247,159 @@ def analysis_output(reply, subject, binding):
     }
 
 
+def build_request(value):
+    if (not isinstance(value, dict) or set(value) != BUILD_FIELDS
+            or not matches(REQUEST, value["request_id"])
+            or not matches(HEX, value["build_input_digest"])
+            or value["build_input_id"] != "urn:sha256:" + value["build_input_digest"]
+            or not matches(REPOSITORY, value["repository"]) or len(value["repository"]) > 200
+            or not matches(COMMIT, value["evidence_commit_sha"])):
+        raise ValueError("invalid build request")
+    return value
+
+
+def build_handoff(directory, device, subject):
+    try:
+        handoff = read_private(directory, "build-handoff.json")
+        if (set(handoff) != {"device_id", "expires_at", "request", *subject}
+                or handoff["device_id"] != device
+                or any(handoff[key] != value for key, value in subject.items())
+                or not epoch(handoff["expires_at"]) or handoff["expires_at"] <= time.time()):
+            raise ValueError("invalid build handoff")
+        build_request(handoff["request"])
+        return handoff
+    except (OSError, ValueError, RecursionError):
+        raise Unavailable("BUILD_HANDOFF_UNAVAILABLE") from None
+
+
+def read_tracking(directory, owner):
+    try:
+        state = read_private(directory, BUILD_STATE, MAX_STATE)
+    except FileNotFoundError:
+        return {"owner": owner, "latest": None, "requests": {}}
+    except (OSError, ValueError, RecursionError):
+        raise Unavailable("BUILD_TRACKING_UNAVAILABLE") from None
+    try:
+        if set(state) != {"owner", "latest", "requests"} or state["owner"] != owner:
+            raise ValueError("invalid tracking owner")
+        requests = state["requests"]
+        if (not isinstance(requests, dict) or not 0 < len(requests) <= MAX_TRACKED
+                or not matches(REQUEST, state["latest"]) or state["latest"] not in requests):
+            raise ValueError("invalid tracking index")
+        for key, entry in requests.items():
+            if (not isinstance(entry, dict) or set(entry) != {"request", "confirmation"}
+                    or not matches(HEX, entry["confirmation"])
+                    or build_request(entry["request"])["request_id"] != key):
+                raise ValueError("invalid tracked request")
+    except ValueError:
+        raise Unavailable("BUILD_TRACKING_UNAVAILABLE") from None
+    return state
+
+
+def write_tracking(directory, state):
+    fd, path = tempfile.mkstemp(prefix=".build-requests.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(path, os.path.join(directory, BUILD_STATE))
+        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    finally:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def build_reply(reply, request):
+    if (any(reply.get(key) is not False for key in FLAGS)
+            or any(reply.get(key) != value for key, value in request.items())
+            or not matches(TASK_ID, reply.get("internal_task_id"))
+            or not isinstance(reply.get("status"), str) or reply["status"] not in BUILD_STATUSES):
+        raise Unavailable("GATEWAY_RESPONSE_INVALID")
+    return {"status": reply["status"]}
+
+
+def build_operation(method, config, endpoint, subject, params, directory):
+    # Both the device identity and origin are fixed for all locally tracked requests.
+    owner = [config["device_id"], *endpoint]
+    if method == "build_status":
+        state = read_tracking(directory, owner)
+        if state["latest"] is None:
+            raise Unavailable("BUILD_NOT_TRACKED")
+        entry = state["requests"][state["latest"]]
+        request = entry["request"]
+        reply = exchange(endpoint, config["bearer"], "/builds/" + request["request_id"], None)
+        if (read_tracking(directory, owner)["latest"] != state["latest"]
+                or read_private(directory, "gateway.json") != config):
+            raise Unavailable("BUILD_REQUEST_CONFLICT")
+        return {"tracking_ref": entry["confirmation"], **build_reply(reply, request)}
+
+    if (not matches(ID, subject.get("snapshot_id"))
+            or not matches(GENERATION, subject.get("scan_generation"))
+            or not matches(HEX, subject.get("snapshot_sha256"))):
+        raise Unavailable("BUILD_HANDOFF_UNAVAILABLE")
+
+    if method == "build_candidate":
+        return inspect_candidate(directory, owner, subject)[0]
+
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(os.path.join(directory, "build-requests.lock"), flags, 0o600), "rb") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size != 0):
+            raise Unavailable("BUILD_TRACKING_UNAVAILABLE")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Unavailable("BUILD_TRACKING_BUSY") from None
+
+        candidate, request, state, candidate_handoff = inspect_candidate(directory, owner, subject)
+        confirmation = candidate["confirmation"]
+        if params["confirmation"] != confirmation:
+            raise Unavailable("BUILD_REQUEST_CONFLICT")
+        action = params["action"]
+        if candidate["action"] != action:
+            raise Unavailable("BUILD_ALREADY_TRACKED" if action == "submit" else "BUILD_REQUEST_CONFLICT")
+        if action == "submit":
+            state["latest"] = request["request_id"]
+            state["requests"][state["latest"]] = {"request": request, "confirmation": confirmation}
+        # A visible rename does not prove the directory sync succeeded. Publish
+        # the same validated journal durably even when replaying a recorded request.
+        write_tracking(directory, state)
+        # Recheck after fsync, before the only POST path. The scan gate is held by rpcd.
+        if (build_handoff(directory, owner[0], subject) != candidate_handoff
+                or read_private(directory, "gateway.json") != config):
+            raise Unavailable("BUILD_REQUEST_CONFLICT")
+        reply = exchange(endpoint, config["bearer"], "/builds", request)
+        return {"tracking_ref": confirmation, **build_reply(reply, request)}
+
+
+def inspect_candidate(directory, owner, subject):
+    handoff = build_handoff(directory, owner[0], subject)
+    request = handoff["request"]
+    # A confirmation can only select the current server-owned handoff.
+    # Expiry may be renewed by the operator without changing immutable input.
+    bind = {key: value for key, value in handoff.items() if key != "expires_at"}
+    confirmation = hashlib.sha256(json.dumps([owner, bind], sort_keys=True).encode()).hexdigest()
+    state = read_tracking(directory, owner)
+    previous = state["requests"].get(request["request_id"])
+    if previous is None:
+        if len(state["requests"]) >= MAX_TRACKED:
+            raise Unavailable("BUILD_TRACKING_UNAVAILABLE")
+        action = "submit"
+    elif previous != {"request": request, "confirmation": confirmation} or state["latest"] != request["request_id"]:
+        raise Unavailable("BUILD_REQUEST_CONFLICT")
+    else:
+        action = "retry"
+    return {"confirmation": confirmation, "action": action}, request, state, handoff
+
+
 def invoke(method, subject, raw, directory):
     try:
         params = strict_json(raw)
@@ -226,9 +407,13 @@ def invoke(method, subject, raw, directory):
         session = params.pop("ubus_rpc_session", None)
         if session is not None and not matches(re.compile(r"[a-f0-9]{32}"), session):
             raise ValueError("invalid session envelope")
-        expected = set() if method == "targets" else {"target_ref", *subject}
+        expected = {
+            "analyze": {"target_ref", *subject}, "build_submit": {"confirmation", "action"},
+        }.get(method, set())
         if (set(params) != expected or method == "analyze"
-                and not matches(REF, params["target_ref"])):
+                and not matches(REF, params["target_ref"])
+                or method == "build_submit" and (not matches(HEX, params["confirmation"])
+                                                 or params["action"] not in ("submit", "retry"))):
             raise ValueError("unexpected parameter")
     except (ValueError, RecursionError):
         raise Unavailable("INVALID_REQUEST") from None
@@ -238,6 +423,8 @@ def invoke(method, subject, raw, directory):
             or not matches(MACHINE, config["device_id"]) or not matches(TOKEN, config["bearer"])):
         raise ValueError("invalid Gateway configuration")
     endpoint = origin(config["url"])
+    if method in {"build_candidate", "build_submit", "build_status"}:
+        return {"available": True, **FLAGS, **build_operation(method, config, endpoint, subject, params, directory)}
     if method == "targets":
         reply = exchange(endpoint, config["bearer"], "/targets", None)
     else:
@@ -276,7 +463,10 @@ def main():
         method = sys.argv[1] if len(sys.argv) > 1 else ""
         subject = dict(zip(("snapshot_id", "scan_generation", "snapshot_sha256"), sys.argv[2:]))
         raw = sys.stdin.buffer.read(2049)
-        if len(raw) > 2048 or (method, len(sys.argv)) not in {("targets", 2), ("analyze", 5)}:
+        if len(raw) > 2048 or (method, len(sys.argv)) not in {
+            ("targets", 2), ("analyze", 5), ("build_status", 2),
+            ("build_candidate", 5), ("build_submit", 5),
+        }:
             raise Unavailable("INVALID_REQUEST")
         result = invoke(method, subject, raw, DIRECTORY)
     except Unavailable as exc:

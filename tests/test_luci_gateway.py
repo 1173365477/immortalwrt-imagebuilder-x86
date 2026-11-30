@@ -321,6 +321,8 @@ Date.now = () => (analysis.expires_at - 150) * 1000 +
 const rpc = { declare: spec => (...args) => {
   rpcCalls.push({method: spec.method, args});
   if (spec.method === 'targets') return Promise.resolve({available:true,...catalog});
+  if (spec.method === 'build_candidate' || spec.method === 'build_status')
+    return Promise.resolve({available:false});
   if (spec.method === 'snapshot_identity') return Promise.resolve(current);
   if (spec.method === 'status') {
     if (!statusChanged) return Promise.resolve({scan_status:'completed'});
@@ -415,3 +417,412 @@ view.render([{}, {}, {}, {}]);
         "status_unavailable": "Unavailable — current scan status could not be verified.",
         "late_after_denial": "Unavailable — current scan status could not be verified.",
     }[event]
+
+
+@pytest.fixture
+def build_environment(tmp_path, client, monkeypatch):
+    from test_gateway_build_admission import app_client
+    from test_gateway_t14b import request, seed_mock_admission, service
+
+    store, _, github, worker = service(tmp_path)
+    token = store.issue_credential("router-a", ttl_seconds=1800)
+    build = request()
+    admission_id, _ = seed_mock_admission(store, "router-a", build, token=token, grant=False)
+    directory = tmp_path / "private"
+    directory.mkdir(mode=0o700)
+    write_private(directory / "gateway.json", {
+        "device_id": "router-a", "bearer": token, "url": "https://gateway.test",
+    })
+    handoff = {
+        "device_id": "router-a", "request": build.model_dump(), **SUBJECT,
+        "expires_at": int(time.time()) + 120,
+    }
+    write_private(directory / "build-handoff.json", handoff)
+    calls = []
+    with app_client(store, worker) as gateway:
+        def exchange(endpoint, bearer, path, data):
+            assert endpoint == ("gateway.test", 443)
+            calls.append((path, data))
+            response = gateway.request(
+                "GET" if data is None else "POST", path, json=data,
+                headers={"Authorization": "Bearer " + bearer},
+            )
+            if response.status_code == 404:
+                raise client.Unavailable("BUILD_TASK_NOT_FOUND")
+            if response.status_code in (401, 403):
+                raise client.Unavailable("GATEWAY_POLICY")
+            assert response.status_code in (200, 201)
+            return response.json()
+
+        monkeypatch.setattr(client, "exchange", exchange)
+        yield directory, handoff, store, github, admission_id, calls
+
+
+def build_rpc(client, directory, method, subject=SUBJECT, **params):
+    return client.invoke(method, subject if method != "build_status" else {},
+                         json.dumps(params).encode(), directory)
+
+
+def submit_build(client, directory, candidate, action=None):
+    return build_rpc(client, directory, "build_submit",
+                     confirmation=candidate["confirmation"], action=action or candidate["action"])
+
+
+def test_build_response_loss_refresh_and_explicit_replay(client, build_environment, monkeypatch):
+    from test_gateway_t14b import WORKFLOW
+
+    directory, handoff, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    candidate = build_rpc(client, directory, "build_candidate")
+    assert candidate["action"] == "submit"
+    exchange = client.exchange
+
+    def lose_reply(endpoint, bearer, path, data):
+        # The persisted identity is already recoverable when the first POST starts.
+        state = json.loads((directory / client.BUILD_STATE).read_text())
+        assert state["requests"][state["latest"]]["request"] == handoff["request"]
+        exchange(endpoint, bearer, path, data)
+        raise TimeoutError
+
+    with monkeypatch.context() as scope:
+        scope.setattr(client, "exchange", lose_reply)
+        with pytest.raises(TimeoutError):
+            submit_build(client, directory, candidate)
+    with pytest.raises(client.Unavailable, match="BUILD_ALREADY_TRACKED"):
+        submit_build(client, directory, candidate)
+    for _ in range(2):
+        status = build_rpc(client, directory, "build_status", subject={})
+        assert status["status"] in {"QUEUED", "RUNNING"}
+        assert status["tracking_ref"] == candidate["confirmation"]
+        assert status["flash_ready"] is status["dispatch_allowed"] is False
+    assert [bool(data) for _, data in calls] == [True, False, False]
+    retry = build_rpc(client, directory, "build_candidate")
+    assert retry["action"] == "retry" and retry["confirmation"] == candidate["confirmation"]
+    submit_build(client, directory, retry)
+    assert calls[-1] == calls[0]
+    assert github.dispatch_calls == 1
+    assert (directory / client.BUILD_STATE).stat().st_mode & 0o777 == 0o600
+    assert "bearer" not in (directory / client.BUILD_STATE).read_text()
+
+
+def test_concurrent_submission_and_refresh_only_query(client, build_environment, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from test_gateway_t14b import WORKFLOW
+
+    directory, _, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    candidate = build_rpc(client, directory, "build_candidate")
+    exchange = client.exchange
+    entered, resume = threading.Event(), threading.Event()
+
+    def delayed_exchange(*args):
+        if args[-1] is not None:
+            entered.set()
+            assert resume.wait(5)
+        return exchange(*args)
+
+    monkeypatch.setattr(client, "exchange", delayed_exchange)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(submit_build, client, directory, candidate)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(client.Unavailable, match="BUILD_TRACKING_BUSY"):
+                submit_build(client, directory, candidate)
+            with pytest.raises(client.Unavailable, match="BUILD_TASK_NOT_FOUND"):
+                build_rpc(client, directory, "build_status")
+            assert calls == [("/builds/request-001", None)]
+        finally:
+            resume.set()
+        assert future.result(timeout=5)["status"] == "QUEUED"
+    assert github.dispatch_calls == 1
+    assert len([data for _, data in calls if data]) == 1
+
+
+@pytest.mark.parametrize("reason", ["missing_grant", "revoked", "expired"])
+def test_gateway_still_rejects_unapproved_or_invalid_credential(client, build_environment, reason):
+    from test_gateway_t14b import WORKFLOW
+
+    directory, _, store, github, admission, calls = build_environment
+    if reason != "missing_grant":
+        store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+        token = json.loads((directory / "gateway.json").read_text())["bearer"]
+        credential_id = store.authenticate(token).credential_id
+        if reason == "revoked":
+            store.revoke_credential(credential_id)
+        else:
+            with store._connect() as db:
+                db.execute("UPDATE device_credentials SET expires_at=1 WHERE credential_id=?", (credential_id,))
+    candidate = build_rpc(client, directory, "build_candidate")
+    with pytest.raises(client.Unavailable, match="GATEWAY_POLICY"):
+        submit_build(client, directory, candidate)
+    assert len(calls) == 1 and github.dispatch_calls == 0
+    assert build_rpc(client, directory, "build_candidate")["action"] == "retry"
+
+
+@pytest.mark.parametrize("defect", ["missing", "expired", "device", "snapshot_id", "scan_generation",
+                                   "snapshot_sha256", "injected", "replaced_input"])
+def test_candidate_mismatch_denies_post(client, build_environment, defect):
+    directory, handoff, _, _, _, calls = build_environment
+    candidate = build_rpc(client, directory, "build_candidate")
+    path = directory / "build-handoff.json"
+    scan = SUBJECT.copy()
+    if defect == "missing":
+        path.unlink()
+    elif defect == "injected":
+        with pytest.raises(client.Unavailable, match="INVALID_REQUEST"):
+            build_rpc(client, directory, "build_submit", confirmation=candidate["confirmation"],
+                      action="submit", request_id="different")
+    else:
+        if defect == "expired":
+            handoff["expires_at"] = 1
+        elif defect == "device":
+            handoff["device_id"] = "router-b"
+        elif defect == "replaced_input":
+            handoff["request"].update(build_input_digest="b" * 64, build_input_id="urn:sha256:" + "b" * 64)
+        else:
+            scan[defect] = {"snapshot_id": "urn:sha256:" + "b" * 64,
+                            "scan_generation": "c" * 64 + "-1700000001-19",
+                            "snapshot_sha256": "b" * 64}[defect]
+        write_private(path, handoff)
+    pattern = {"injected": None, "replaced_input": "BUILD_REQUEST_CONFLICT"}.get(defect, "BUILD_HANDOFF_UNAVAILABLE")
+    if pattern:
+        with pytest.raises(client.Unavailable, match=pattern):
+            build_rpc(client, directory, "build_submit", scan, confirmation=candidate["confirmation"], action="submit")
+    assert not calls and not (directory / client.BUILD_STATE).exists()
+
+
+def test_scan_change_preserves_status_and_same_id_cannot_change_input(client, build_environment):
+    directory, handoff, _, github, _, calls = build_environment
+    candidate = build_rpc(client, directory, "build_candidate")
+    with pytest.raises(client.Unavailable, match="GATEWAY_POLICY"):
+        submit_build(client, directory, candidate)
+    scan = {**SUBJECT, "scan_generation": "c" * 64 + "-1700000001-19"}
+    with pytest.raises(client.Unavailable, match="BUILD_HANDOFF_UNAVAILABLE"):
+        build_rpc(client, directory, "build_candidate", scan)
+    assert build_rpc(client, directory, "build_status")["status"] == "VALIDATED"
+    handoff.update(scan)
+    handoff["request"].update(build_input_digest="b" * 64, build_input_id="urn:sha256:" + "b" * 64)
+    write_private(directory / "build-handoff.json", handoff)
+    with pytest.raises(client.Unavailable, match="BUILD_REQUEST_CONFLICT"):
+        build_rpc(client, directory, "build_candidate", scan)
+    config = json.loads((directory / "gateway.json").read_text())
+    write_private(directory / "gateway.json", {**config, "device_id": "router-b"})
+    with pytest.raises(client.Unavailable, match="BUILD_TRACKING_UNAVAILABLE"):
+        build_rpc(client, directory, "build_status")
+    assert [bool(data) for _, data in calls] == [True, False]
+    assert github.dispatch_calls == 0
+
+
+def test_tls_build_status_binds_full_request_and_404_never_posts(client, https_gateway):
+    from test_gateway_t14b import request
+
+    directory, calls, reply, _ = https_gateway
+    build = request().model_dump()
+    write_private(directory / "build-handoff.json", {
+        "device_id": "device-test", "request": build, **SUBJECT,
+        "expires_at": int(time.time()) + 120,
+    })
+    candidate = build_rpc(client, directory, "build_candidate")
+    response = {**build, **FLAGS, "status": "DISPATCH_UNKNOWN", "private": BEARER,
+                "internal_task_id": "12345678-1234-1234-1234-123456789012"}
+    reply.update(status=201, body=json.dumps(response).encode())
+    submitted = submit_build(client, directory, candidate)
+    assert submitted == {"available": True, **FLAGS, "status": "DISPATCH_UNKNOWN",
+                         "tracking_ref": candidate["confirmation"]}
+    assert calls[0][:3] == ("POST", "/builds", "Bearer " + BEARER)
+    assert json.loads(calls[0][3]) == build
+    assert BEARER not in json.dumps(submitted)
+
+    for http_status, body, code in [
+        (404, {}, "BUILD_TASK_NOT_FOUND"),
+        (503, {}, "GATEWAY_UNAVAILABLE"),
+        (200, {**response, "build_input_digest": "0" * 64}, "GATEWAY_RESPONSE_INVALID"),
+        (200, {**response, "dispatch_allowed": True}, "GATEWAY_RESPONSE_INVALID"),
+    ]:
+        reply.update(status=http_status, body=json.dumps(body).encode())
+        with pytest.raises(client.Unavailable, match=code):
+            build_rpc(client, directory, "build_status")
+    reply.update(status=200, body=json.dumps(response).encode())
+    assert build_rpc(client, directory, "build_status") == submitted
+    assert [call[:2] for call in calls[1:]] == [("GET", "/builds/request-001")] * 5
+
+
+def test_handoff_expiry_after_tracking_write_still_blocks_post(client, build_environment, monkeypatch):
+    directory, handoff, _, github, _, calls = build_environment
+    candidate = build_rpc(client, directory, "build_candidate")
+    write = client.write_tracking
+
+    def expire_after_write(directory, state):
+        write(directory, state)
+        write_private(directory / "build-handoff.json", {**handoff, "expires_at": 1})
+
+    monkeypatch.setattr(client, "write_tracking", expire_after_write)
+    with pytest.raises(client.Unavailable, match="BUILD_HANDOFF_UNAVAILABLE"):
+        submit_build(client, directory, candidate)
+    assert not calls and github.dispatch_calls == 0
+    assert (directory / client.BUILD_STATE).exists()
+
+
+@pytest.mark.parametrize("event", ["lost", "refresh", "unknown", "404", "denied", "out_of_order", "scan_changed"])
+def test_build_panel_requires_click_and_ignores_late_status(event):
+    # Evaluate the real view function with controllable RPC promises and DOM nodes.
+    program = r"""
+const fs = require('fs'), assert = require('node:assert/strict');
+const { event } = JSON.parse(fs.readFileSync(0));
+const source = fs.readFileSync(process.argv[2], 'utf8');
+const rpcCalls = [], nodes = [];
+let resolveOld, resolveSubmit, statusReads = 0, scanChanged = false;
+const token = 'a'.repeat(64);
+const rpc = {declare: spec => (...args) => {
+  rpcCalls.push([spec.method, ...args]);
+  if (spec.method === 'build_candidate') return Promise.resolve(scanChanged ? {available:false} :
+    {available:true, confirmation:token, action:event === 'refresh' ? 'retry' : 'submit'});
+  if (spec.method === 'build_status') {
+    ++statusReads;
+    if (event === 'out_of_order' && statusReads === 1)
+      return new Promise(resolve => { resolveOld = resolve; });
+    if (event === '404') return Promise.resolve({available:false, error_code:'BUILD_TASK_NOT_FOUND'});
+    return Promise.resolve({available:true, tracking_ref:token, status:
+      event === 'unknown' ? 'DISPATCH_UNKNOWN' : 'RUNNING'});
+  }
+  if (spec.method === 'build_submit') {
+    if (event === 'denied') return Promise.reject(new Error('Access denied'));
+    return new Promise((_resolve, reject) => { resolveSubmit = () => reject(new Error('RPC lost')); });
+  }
+  throw new Error('Unexpected RPC method ' + spec.method);
+}};
+function E(tag, attrs, text) {
+  const node = {tag, attrs, textContent:text, events:{}, addEventListener(k, fn) { this.events[k] = fn; }};
+  nodes.push(node);
+  return node;
+}
+const panel = new Function('rpc','E','_',
+  source.slice(0, source.lastIndexOf('return view.extend(')) + 'return buildPanel();'
+)(rpc, E, x=>x);
+(async function() {
+  await new Promise(resolve => setImmediate(resolve));
+  const [submit, refresh, retry] = nodes.filter(n=>n.tag === 'button');
+  const [status, feedback] = nodes.filter(n=>n.attrs.role === 'status');
+  const posts = () => rpcCalls.filter(call=>call[0] === 'build_submit');
+  assert.equal(posts().length, 0);
+  if (event === 'lost' || event === 'denied') {
+    const first = submit.events.click();
+    assert.equal(submit.disabled, true);
+    assert.equal(submit.events.click(), undefined);
+    if (resolveSubmit) resolveSubmit();
+    await first;
+    assert.deepEqual(posts(), [['build_submit',token,'submit']]);
+    assert.match(feedback.textContent, /could not be confirmed/);
+    await refresh.events.click();
+    assert.equal(posts().length, 1);
+  } else if (event === 'out_of_order') {
+    await refresh.events.click();
+    resolveOld({available:true,tracking_ref:token,status:'QUEUED'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(status.textContent, /RUNNING/);
+  } else if (event === 'scan_changed') {
+    scanChanged = true;
+    panel.invalidateCandidate();
+    await panel.check();
+    assert.equal(submit.disabled, true);
+    assert.equal(submit.events.click(), undefined);
+    await refresh.events.click();
+    assert.match(status.textContent, /RUNNING/);
+  } else {
+    await refresh.events.click();
+    assert.match(status.textContent, new RegExp({unknown:'DISPATCH_UNKNOWN',404:'not confirmed',refresh:'RUNNING'}[event]));
+    if (event === 'refresh') {
+      assert.equal(retry.disabled, false);
+      assert.equal(submit.events.click(), undefined);
+    }
+  }
+  const expected = event === 'lost' || event === 'denied' ? 1 : 0;
+  assert.equal(posts().length, expected);
+  process.stdout.write(JSON.stringify(expected));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+    assert run_node(program, {"event": event}) == int(event in {"lost", "denied"})
+
+
+def test_refresh_reconciles_unknown_mock_dispatch_without_retry(client, build_environment):
+    from test_gateway_t14b import WORKFLOW
+
+    directory, _, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    github.raise_after_dispatch = True
+    candidate = build_rpc(client, directory, "build_candidate")
+    assert submit_build(client, directory, candidate)["status"] == "DISPATCH_UNKNOWN"
+    assert build_rpc(client, directory, "build_status")["status"] == "QUEUED"
+    assert [bool(data) for _, data in calls] == [True, False]
+    assert github.dispatch_calls == 1
+
+
+@pytest.mark.parametrize("defect", ["symlink", "non_private", "write_failure"])
+def test_unsafe_tracking_cannot_submit(client, build_environment, monkeypatch, defect):
+    directory, _, _, github, _, calls = build_environment
+    candidate = build_rpc(client, directory, "build_candidate")
+    path = directory / client.BUILD_STATE
+    if defect == "symlink":
+        path.symlink_to(directory / "gateway.json")
+    elif defect == "non_private":
+        path.write_text("{}")
+        path.chmod(0o644)
+    else:
+        def bad_write(*args):
+            raise OSError("synthetic disk error")
+
+        monkeypatch.setattr(client, "write_tracking", bad_write)
+    expected = OSError if defect == "write_failure" else client.Unavailable
+    with pytest.raises(expected):
+        submit_build(client, directory, candidate)
+    assert not calls and github.dispatch_calls == 0
+
+
+def test_build_retry_requires_durable_tracking_after_directory_sync_failure(
+    client, build_environment, monkeypatch,
+):
+    import os
+    import stat
+
+    from test_gateway_t14b import WORKFLOW
+
+    directory, handoff, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    candidate = build_rpc(client, directory, "build_candidate")
+    path = directory / client.BUILD_STATE
+    fsync = os.fsync
+    failed_syncs = []
+
+    def fail_directory_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            # The rename has already exposed the complete journal to readers.
+            failed_syncs.append(path.read_bytes())
+            raise OSError("synthetic directory fsync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(client.os, "fsync", fail_directory_sync)
+        with pytest.raises(OSError, match="synthetic directory fsync failure"):
+            submit_build(client, directory, candidate)
+        assert not calls and github.dispatch_calls == 0
+        state = json.loads(path.read_bytes())
+        request_id = handoff["request"]["request_id"]
+        assert state["latest"] == request_id
+        assert state["requests"][request_id]["request"] == handoff["request"]
+
+        retry = build_rpc(client, directory, "build_candidate")
+        assert retry["action"] == "retry"
+        assert retry["confirmation"] == candidate["confirmation"]
+        with pytest.raises(OSError, match="synthetic directory fsync failure"):
+            submit_build(client, directory, retry)
+        assert not calls and github.dispatch_calls == 0
+        assert failed_syncs == [path.read_bytes()] * 2
+
+    for _ in range(2):
+        response = submit_build(client, directory, retry)
+        assert response["status"] == "QUEUED"
+        assert response["tracking_ref"] == candidate["confirmation"]
+        assert response["flash_ready"] is response["dispatch_allowed"] is False
+    assert calls == [("/builds", handoff["request"])] * 2
+    assert json.loads(path.read_bytes()) == state
+    assert github.dispatch_calls == 1
