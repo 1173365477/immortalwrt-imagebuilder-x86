@@ -459,7 +459,7 @@ def build_environment(tmp_path, client, monkeypatch):
 
 
 def build_rpc(client, directory, method, subject=SUBJECT, **params):
-    return client.invoke(method, subject if method != "build_status" else {},
+    return client.invoke(method, subject if method not in {"build_status", "build_logs"} else {},
                          json.dumps(params).encode(), directory)
 
 
@@ -663,7 +663,8 @@ def test_handoff_expiry_after_tracking_write_still_blocks_post(client, build_env
     assert (directory / client.BUILD_STATE).exists()
 
 
-@pytest.mark.parametrize("event", ["lost", "refresh", "unknown", "404", "denied", "out_of_order", "scan_changed"])
+@pytest.mark.parametrize("event", ["lost", "refresh", "unknown", "404", "denied", "out_of_order", "scan_changed",
+                                   "log_text", "log_limited", "log_out_of_order", "log_task_switch"])
 def test_build_panel_requires_click_and_ignores_late_status(event):
     # Evaluate the real view function with controllable RPC promises and DOM nodes.
     program = r"""
@@ -671,8 +672,11 @@ const fs = require('fs'), assert = require('node:assert/strict');
 const { event } = JSON.parse(fs.readFileSync(0));
 const source = fs.readFileSync(process.argv[2], 'utf8');
 const rpcCalls = [], nodes = [];
-let resolveOld, resolveSubmit, statusReads = 0, scanChanged = false;
+let resolveOld, resolveSubmit, resolveOldLog, statusReads = 0, logReads = 0, scanChanged = false;
 const token = 'a'.repeat(64);
+const nextToken = 'b'.repeat(64);
+const logResult = (tracking_ref, text) => ({available:true, tracking_ref, lines:[text], truncated:true,
+  dispatch_allowed:false, flash_ready:false});
 const rpc = {declare: spec => (...args) => {
   rpcCalls.push([spec.method, ...args]);
   if (spec.method === 'build_candidate') return Promise.resolve(scanChanged ? {available:false} :
@@ -682,8 +686,18 @@ const rpc = {declare: spec => (...args) => {
     if (event === 'out_of_order' && statusReads === 1)
       return new Promise(resolve => { resolveOld = resolve; });
     if (event === '404') return Promise.resolve({available:false, error_code:'BUILD_TASK_NOT_FOUND'});
-    return Promise.resolve({available:true, tracking_ref:token, status:
+    const active = event === 'log_task_switch' && statusReads > 1 ? nextToken : token;
+    return Promise.resolve({available:true, tracking_ref:active, status:
       event === 'unknown' ? 'DISPATCH_UNKNOWN' : 'RUNNING'});
+  }
+  if (spec.method === 'build_logs') {
+    assert.deepEqual(args, []);
+    ++logReads;
+    if (event === 'log_limited') return Promise.resolve({available:false, error_code:'GATEWAY_LIMITED'});
+    if (['log_out_of_order', 'log_task_switch'].includes(event) && logReads === 1)
+      return new Promise(resolve => { resolveOldLog = resolve; });
+    const active = event === 'log_task_switch' && statusReads > 1 ? nextToken : token;
+    return Promise.resolve(logResult(active, '<b>plain text</b>'));
   }
   if (spec.method === 'build_submit') {
     if (event === 'denied') return Promise.reject(new Error('Access denied'));
@@ -692,7 +706,8 @@ const rpc = {declare: spec => (...args) => {
   throw new Error('Unexpected RPC method ' + spec.method);
 }};
 function E(tag, attrs, text) {
-  const node = {tag, attrs, textContent:text, events:{}, addEventListener(k, fn) { this.events[k] = fn; }};
+  const node = {tag, attrs, textContent:text, events:{}, addEventListener(k, fn) { this.events[k] = fn; },
+                set innerHTML(value) { throw new Error('Unexpected HTML rendering'); }};
   nodes.push(node);
   return node;
 }
@@ -701,8 +716,9 @@ const panel = new Function('rpc','E','_',
 )(rpc, E, x=>x);
 (async function() {
   await new Promise(resolve => setImmediate(resolve));
-  const [submit, refresh, retry] = nodes.filter(n=>n.tag === 'button');
-  const [status, feedback] = nodes.filter(n=>n.attrs.role === 'status');
+  const [submit, refresh, retry, logs] = nodes.filter(n=>n.tag === 'button');
+  const [status, feedback, logStatus] = nodes.filter(n=>n.attrs.role === 'status');
+  const logText = nodes.find(n=>n.tag === 'pre');
   const posts = () => rpcCalls.filter(call=>call[0] === 'build_submit');
   assert.equal(posts().length, 0);
   if (event === 'lost' || event === 'denied') {
@@ -728,6 +744,27 @@ const panel = new Function('rpc','E','_',
     assert.equal(submit.events.click(), undefined);
     await refresh.events.click();
     assert.match(status.textContent, /RUNNING/);
+  } else if (event.startsWith('log_')) {
+    assert.equal(logReads, 0);
+    const first = logs.events.click();
+    if (event === 'log_out_of_order') {
+      await logs.events.click();
+      resolveOldLog(logResult(token, 'stale log'));
+    } else if (event === 'log_task_switch') {
+      await refresh.events.click();
+      resolveOldLog(logResult(token, 'stale task'));
+      await first;
+      assert.equal(logText.textContent, '');
+      await logs.events.click();
+    }
+    await first;
+    if (event === 'log_limited') {
+      assert.match(logStatus.textContent, /limit was reached/);
+      assert.equal(logText.textContent, '');
+    } else {
+      assert.equal(logText.textContent, '<b>plain text</b>');
+      assert.equal(logStatus.textContent, 'Build logs truncated.');
+    }
   } else {
     await refresh.events.click();
     assert.match(status.textContent, new RegExp({unknown:'DISPATCH_UNKNOWN',404:'not confirmed',refresh:'RUNNING'}[event]));
@@ -755,6 +792,115 @@ def test_refresh_reconciles_unknown_mock_dispatch_without_retry(client, build_en
     assert build_rpc(client, directory, "build_status")["status"] == "QUEUED"
     assert [bool(data) for _, data in calls] == [True, False]
     assert github.dispatch_calls == 1
+
+
+def test_build_logs_are_bound_read_only_and_redacted(client, build_environment):
+    from test_gateway_t14b import WORKFLOW, log_zip
+
+    directory, _, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    token = json.loads((directory / "gateway.json").read_text())["bearer"]
+    github.logs = log_zip((f"<b>plain text</b>\x1b\nclient {token}\n"
+                           "install CANARY-INSTALLATION-TOKEN-1\n").encode())
+    candidate = build_rpc(client, directory, "build_candidate")
+    submit_build(client, directory, candidate)
+    calls.clear()
+    output = build_rpc(client, directory, "build_logs")
+    assert calls == [("/builds/request-001", None), ("/builds/request-001/logs", None)]
+    assert output == {"available": True, **FLAGS, "tracking_ref": candidate["confirmation"],
+                      "lines": ["<b>plain text</b>", "client [REDACTED_TOKEN]", "install [REDACTED_TOKEN]"],
+                      "truncated": False}
+    assert github.dispatch_calls == 1
+
+    for field in ("request_id", "github_run_id", "github_run_attempt", "url"):
+        with pytest.raises(client.Unavailable, match="INVALID_REQUEST"):
+            build_rpc(client, directory, "build_logs", **{field: "foreign"})
+    config_path = directory / "gateway.json"
+    foreign = store.issue_credential("router-b", ttl_seconds=120)
+    config = json.loads(config_path.read_text())
+    write_private(config_path, {**config, "bearer": foreign})
+    calls.clear()
+    with pytest.raises(client.Unavailable, match="BUILD_TASK_NOT_FOUND"):
+        build_rpc(client, directory, "build_logs")
+    assert calls == [("/builds/request-001", None)]
+
+
+@pytest.mark.parametrize("defect", ["task", "run", "attempt", "missing_attempt", "unbound_status", "lines",
+                                   "bytes", "controls", "credential", "changed_task", "display_truncation"])
+def test_build_logs_reject_unbound_replies_and_cap_display(client, build_environment, monkeypatch, defect):
+    from test_gateway_t14b import WORKFLOW
+
+    directory, _, store, _, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    candidate = build_rpc(client, directory, "build_candidate")
+    submit_build(client, directory, candidate)
+    exchange = client.exchange
+
+    def log_exchange(endpoint, bearer, path, data):
+        result = exchange(endpoint, bearer, path, data)
+        if path.endswith("/logs"):
+            if defect == "task":
+                result["internal_task_id"] = "00000000-0000-0000-0000-000000000000"
+            elif defect == "run":
+                result["github_run_id"] += 1
+            elif defect == "attempt":
+                result["github_run_attempt"] += 1
+            elif defect == "missing_attempt":
+                del result["github_run_attempt"]
+            elif defect == "lines":
+                result["lines"] = [""] * (client.MAX_LOG_LINES + 1)
+            elif defect == "bytes":
+                result["lines"] = ["界" * 1000] * 22
+            elif defect == "controls":
+                result["lines"] = ["unsafe\x1fline"]
+            elif defect == "credential":
+                result["lines"] = [bearer]
+            elif defect == "display_truncation":
+                result.update(lines=['"' * 1000] * 20, raw_archive="private-archive-canary")
+            elif defect == "changed_task":
+                state = json.loads((directory / client.BUILD_STATE).read_text())
+                state["requests"]["request-002"] = {
+                    "confirmation": "e" * 64,
+                    "request": {**state["requests"][state["latest"]]["request"], "request_id": "request-002"},
+                }
+                state["latest"] = "request-002"
+                client.write_tracking(directory, state)
+        elif defect == "unbound_status":
+            result["github_run_attempt"] = None
+        return result
+
+    monkeypatch.setattr(client, "exchange", log_exchange)
+    calls.clear()
+    if defect == "display_truncation":
+        output = build_rpc(client, directory, "build_logs")
+        assert output["truncated"] is True and 0 < len(output["lines"]) < 20
+        assert len(json.dumps(output).encode()) < client.MAX_REPLY
+        assert "private-archive-canary" not in json.dumps(output)
+    else:
+        code = {"unbound_status": "BUILD_LOGS_UNAVAILABLE", "changed_task": "BUILD_REQUEST_CONFLICT"}
+        with pytest.raises(client.Unavailable, match=code.get(defect, "GATEWAY_RESPONSE_INVALID")):
+            build_rpc(client, directory, "build_logs")
+    expected = [("/builds/request-001", None)]
+    if defect != "unbound_status":
+        expected.append(("/builds/request-001/logs", None))
+    assert calls == expected
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("limited", "GATEWAY_LIMITED"), ("oversized", "GATEWAY_RESPONSE_INVALID"),
+    ("archive", "GATEWAY_RESPONSE_INVALID"),
+])
+def test_log_transport_limits_and_rejects_archives(client, https_gateway, fault, code):
+    _, calls, reply, port = https_gateway
+    if fault == "limited":
+        reply["status"] = 429
+    elif fault == "oversized":
+        reply["body"] = b" " * (client.MAX_LOG_REPLY + 1)
+    else:
+        reply.update(content_type="application/zip", body=b"PK synthetic archive")
+    with pytest.raises(client.Unavailable, match=code):
+        client.exchange(("localhost", port), BEARER, "/builds/request-001/logs", None)
+    assert [call[:2] for call in calls] == [("GET", "/builds/request-001/logs")]
 
 
 @pytest.mark.parametrize("defect", ["symlink", "non_private", "write_failure"])

@@ -15,6 +15,7 @@ from .github import (
     GitHubAPI, GitHubAppTokenProvider, WORKFLOW_ID, sanitize_log_archive,
     read_with_backoff, select_unique_run, validate_run,
 )
+from .models import LogResponse
 from .state import TaskStatus
 
 
@@ -302,10 +303,14 @@ class T14BService:
                 entry.lock.release()
             self._unregister_artifact_lock(task.internal_task_id, entry)
 
-    def logs(self, task: TaskRecord) -> tuple[list[str], bool]:
+    def logs(self, task: TaskRecord) -> LogResponse:
         intent = self._intent(task)
         if not intent.github_run_id or not intent.github_run_attempt:
             raise GatewayError(ErrorCode.EVIDENCE_NOT_FOUND, 404)
+        if (intent.device_id, intent.request_id, intent.github_run_id, intent.github_run_attempt) != (
+            task.device_id, task.request_id, task.github_run_id, task.github_run_attempt,
+        ):
+            raise GatewayError(ErrorCode.RUN_IDENTITY_MISMATCH, 409)
         token = self.token_provider.get()
         run = self._read(
             lambda: self.github.get_run(token, self.repository, intent.github_run_id)
@@ -318,7 +323,12 @@ class T14BService:
                 token, self.repository, intent.github_run_id, intent.github_run_attempt
             )
         )
-        return sanitize_log_archive(raw)
+        lines, truncated = sanitize_log_archive(raw, private_values=(token,))
+        return LogResponse(
+            request_id=task.request_id, internal_task_id=task.internal_task_id,
+            github_run_id=intent.github_run_id, github_run_attempt=intent.github_run_attempt,
+            lines=lines, truncated=truncated,
+        )
 
     def _intent(self, task: TaskRecord) -> DispatchIntent:
         intent = self.store.get_dispatch_intent(task.internal_task_id)

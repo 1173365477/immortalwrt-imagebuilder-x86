@@ -379,13 +379,16 @@ def select_unique_run(candidates: list[WorkflowRun], intent: DispatchIntent) -> 
     return matches[0]
 
 
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _SECRET = re.compile(
     r"(?i)\b(authorization|token|secret|password|proxy[_-]?subscription)\s*[:=].*$"
 )
 _TOKEN = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+    r"|(?<![A-Za-z0-9_-])[a-f0-9]{32}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"
 )
+_BEARER = re.compile(r"(?i)\bbearer +[^\s,;]+")
+_MAX_LOG_LINE = 1000
 
 
 @dataclass(frozen=True)
@@ -399,17 +402,22 @@ class LogLimits:
     output_lines: int = 1000
 
 
-def _sanitize_line(source: str) -> str:
-    line = _CONTROL.sub("", source)[:1000]
+def _sanitize_line(source: str, private_values: tuple[str, ...]) -> str:
+    line = _CONTROL.sub("", source.replace("\t", " "))
+    for value in private_values:
+        if value:
+            line = line.replace(value, "[REDACTED_TOKEN]")
     line = _SECRET.sub(lambda match: match.group(1) + "=[REDACTED]", line)
+    line = _BEARER.sub("[REDACTED_TOKEN]", line)
     return _TOKEN.sub("[REDACTED_TOKEN]", line)
 
 
-def sanitize_log_archive(raw: bytes, *, limits: LogLimits = LogLimits()
+def sanitize_log_archive(raw: bytes, *, limits: LogLimits = LogLimits(), private_values: tuple[str, ...] = ()
                          ) -> tuple[list[str], bool]:
     if not raw or len(raw) > limits.archive_bytes:
         raise GatewayError(ErrorCode.UPSTREAM_UNAVAILABLE, 503)
     lines: list[str] = []
+    truncated = False
     output_bytes = 0
     total = 0
     names: set[str] = set()
@@ -439,7 +447,10 @@ def sanitize_log_archive(raw: bytes, *, limits: LogLimits = LogLimits()
                     raise ValueError("binary log")
                 text = content.decode("utf-8", errors="strict")
                 for source in text.splitlines():
-                    line = _sanitize_line(source)
+                    line = _sanitize_line(source, private_values)
+                    if len(line) > _MAX_LOG_LINE:
+                        line = line[:_MAX_LOG_LINE]
+                        truncated = True
                     encoded = len(line.encode("utf-8"))
                     if (len(lines) >= limits.output_lines
                             or output_bytes + encoded > limits.output_bytes):
@@ -448,5 +459,5 @@ def sanitize_log_archive(raw: bytes, *, limits: LogLimits = LogLimits()
                     output_bytes += encoded
     except (OSError, UnicodeError, ValueError, zipfile.BadZipFile) as exc:
         raise GatewayError(ErrorCode.UPSTREAM_UNAVAILABLE, 503) from exc
-    return lines, False
+    return lines, truncated
 

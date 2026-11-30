@@ -35,7 +35,7 @@ MAX_MANIFEST_BYTES=131072
 
 case "${1:-}" in
 list)
-	printf '%s\n' '{"status":{},"scan":{},"snapshot":{},"plan":{},"report":{},"snapshot_identity":{},"targets":{},"build_candidate":{},"build_status":{},"build_submit":{"confirmation":"string","action":"string"},"analyze":{"target_ref":"string","snapshot_id":"string","scan_generation":"string","snapshot_sha256":"string"}}'
+	printf '%s\n' '{"status":{},"scan":{},"snapshot":{},"plan":{},"report":{},"snapshot_identity":{},"targets":{},"build_candidate":{},"build_status":{},"build_logs":{},"build_submit":{"confirmation":"string","action":"string"},"analyze":{"target_ref":"string","snapshot_id":"string","scan_generation":"string","snapshot_sha256":"string"}}'
 	exit 0
 	;;
 call|scan-worker) ;;
@@ -708,7 +708,7 @@ if [ "$1" = scan-worker ]; then
 	exit
 fi
 case "${2:-}" in
-	targets|build_status)
+	targets|build_status|build_logs)
 		"$GATEWAY_CLIENT" "$2" 2>/dev/null || emit_error GATEWAY_UNAVAILABLE "Gateway is unavailable"
 		exit 0
 		;;

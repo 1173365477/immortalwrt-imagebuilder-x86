@@ -1142,6 +1142,12 @@ def test_api_dispatch_artifact_logs_and_device_isolation(tmp_path):
         assert client.get("/builds/request-001/logs", headers=headers_b).status_code == 404
         logs = client.get("/builds/request-001/logs", headers=headers_a).json()
         assert "secret" not in json.dumps(logs).lower()
+        assert logs == {
+            "request_id": "request-001", "internal_task_id": created.json()["internal_task_id"],
+            "github_run_id": 101, "github_run_attempt": 1,
+            "lines": ["build ok", "Authorization=[REDACTED]"], "truncated": False,
+            "dispatch_allowed": False, "flash_ready": False,
+        }
         task = app.state.store.get_task("router-a", "request-001")
         task = app.state.store.transition_task(task.internal_task_id, TaskStatus.RUNNING, allow_t14b=True)
         task = app.state.store.transition_task(task.internal_task_id, TaskStatus.VERIFYING_ARTIFACT, allow_t14b=True)
@@ -1282,6 +1288,17 @@ def test_log_archive_is_bounded_sanitized_and_binary_safe():
         sanitize_log_archive(log_zip(b"x" * 1024), limits=LogLimits(member_bytes=64))
     with pytest.raises(GatewayError):
         sanitize_log_archive(log_zip(b"hidden", name="jobs/data.bin"))
+
+
+@pytest.mark.parametrize(("raw", "limits", "expected"), [
+    (b"one\ntwo\nthree", LogLimits(output_lines=2), ["one", "two"]),
+    (b"one\ntwo", LogLimits(output_bytes=5), ["one"]),
+    (b"x" * 980 + b" Authorization: Bearer synthetic-canary", LogLimits(),
+     [("x" * 980 + " Authorization=[REDACTED]")[:1000]]),
+])
+def test_log_truncation_is_explicit_and_redaction_precedes_clipping(raw, limits, expected):
+    lines, truncated = sanitize_log_archive(log_zip(raw), limits=limits)
+    assert truncated and lines == expected
 
 
 def test_logs_require_exact_run_attempt_identity(tmp_path):
