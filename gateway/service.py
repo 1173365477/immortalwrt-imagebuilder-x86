@@ -52,15 +52,16 @@ class T14BService:
         finally:
             self._read_slots.release()
 
-    def dispatch(self, task: TaskRecord, verdict: EvidenceVerdict) -> TaskRecord:
-        if (not verdict.trusted or not verdict.trusted_code_commit_sha
+    def dispatch(self, task: TaskRecord, verdict: EvidenceVerdict, credential_id: str) -> TaskRecord:
+        if (task.repository != self.repository or not verdict.trusted
+                or verdict.evidence_commit_sha != task.evidence_commit_sha or not verdict.trusted_code_commit_sha
                 or not verdict.target_version or not verdict.snapshot_digest
                 or not verdict.plan_digest):
             raise GatewayError(ErrorCode.BUILD_BLOCKED, 409)
         external_task_id = self.store.external_task_id(task.internal_task_id)
         dispatch_ref = f"{self.evidence_ref_prefix}{external_task_id}"
         intent, _ = self.store.create_dispatch_intent(
-            task, trusted_code_commit_sha=verdict.trusted_code_commit_sha,
+            task, credential_id=credential_id, trusted_code_commit_sha=verdict.trusted_code_commit_sha,
             workflow_id=self.workflow_id, dispatch_ref=dispatch_ref,
             snapshot_digest=verdict.snapshot_digest, plan_digest=verdict.plan_digest,
             target_version=verdict.target_version,
@@ -73,6 +74,11 @@ class T14BService:
     def _dispatch_claimed(self, task: TaskRecord, claimed: DispatchIntent) -> TaskRecord:
         dispatch_attempted = False
         try:
+            if (task.repository != self.repository or claimed.internal_task_id != task.internal_task_id
+                    or claimed.trusted_workflow_id != self.workflow_id
+                    or claimed.evidence_commit_sha != task.evidence_commit_sha
+                    or claimed.build_input_digest != task.build_input_digest):
+                raise GatewayError(ErrorCode.DISPATCH_UNKNOWN, 409)
             token = self.token_provider.get()
             resolved = self._read(
                 lambda: self.github.resolve_ref(
@@ -84,7 +90,9 @@ class T14BService:
             # No token acquisition, queue wait, network read, or other blocking
             # operation may occur between this transactional deadline check and
             # the dispatch invocation.
-            self.store.authorize_dispatch_attempt(claimed.dispatch_intent_id)
+            authorized = self.store.authorize_dispatch_attempt(claimed.dispatch_intent_id)
+            if authorized != claimed:
+                raise GatewayError(ErrorCode.DISPATCH_UNKNOWN, 409)
             dispatch_attempted = True
             response = self.github.dispatch(
                 token, self.repository, self.workflow_id, claimed.dispatch_ref,
@@ -123,7 +131,7 @@ class T14BService:
             return self.store.get_task_for_recovery(task.internal_task_id)
         except Exception as exc:
             if (not dispatch_attempted and isinstance(exc, GatewayError)
-                    and exc.code == ErrorCode.REQUEST_EXPIRED):
+                    and exc.code in {ErrorCode.REQUEST_EXPIRED, ErrorCode.DISPATCH_NOT_AUTHORIZED}):
                 return self.store.get_task_for_recovery(task.internal_task_id)
             # Once DISPATCHING, every transport/error result is externally ambiguous.
             self.store.mark_dispatch_unknown(claimed.dispatch_intent_id)

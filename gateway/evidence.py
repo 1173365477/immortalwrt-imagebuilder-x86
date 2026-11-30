@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -11,6 +13,25 @@ from typing import Protocol
 
 from .errors import ErrorCode
 from .models import BuildRequest
+
+
+@dataclass(frozen=True)
+class AdmissionEvidence:
+    device_id: str
+    analysis_id: str
+    request_id: str
+    repository: str
+    build_input_id: str
+    build_input_digest: str
+    snapshot_id: str
+    snapshot_sha256: str
+    scan_generation: str
+    plan_id: str
+    plan_digest: str
+    resolution_digest: str
+    official_index_digest: str
+    rules_digest: str
+    workflow_id: str
 
 
 @dataclass(frozen=True)
@@ -23,6 +44,7 @@ class EvidenceVerdict:
     target_version: str | None = None
     snapshot_digest: str | None = None
     plan_digest: str | None = None
+    admission: AdmissionEvidence | None = None
 
 
 class EvidenceVerifier(Protocol):
@@ -144,7 +166,15 @@ class SubprocessT13Verifier:
 class CommitBoundT13Verifier(SubprocessT13Verifier):
     """T14-B verifier separating reviewed code from the evidence commit."""
 
+    def __init__(self, checkout: Path, trusted_repository: str, timeout_seconds: float = 30.0,
+                 *, approved_code_sha: str | None = None, admission: bool = False):
+        super().__init__(checkout, trusted_repository, timeout_seconds)
+        self.approved_code_sha = approved_code_sha
+        self.admission = admission
+
     def verify(self, request: BuildRequest) -> EvidenceVerdict:
+        if not re.fullmatch(r"[a-f0-9]{40}", self.approved_code_sha or ""):
+            return EvidenceVerdict(False, ErrorCode.EVIDENCE_UNVERIFIED, "no approved code configured")
         if request.repository != self.trusted_repository:
             return EvidenceVerdict(False, ErrorCode.INVALID_REPOSITORY, "repository mismatch")
         try:
@@ -154,6 +184,12 @@ class CommitBoundT13Verifier(SubprocessT13Verifier):
             )
             if head.returncode != 0 or head.stdout.strip() != request.evidence_commit_sha:
                 raise ValueError("evidence checkout mismatch")
+            clean = subprocess.run(
+                ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
+                cwd=self.checkout, capture_output=True, check=False, timeout=5,
+            )
+            if clean.returncode != 0 or clean.stdout:
+                raise ValueError("controlled checkout does not match committed bytes")
             input_path = (
                 self.checkout / "evidence" / "requests" / request.request_id
                 / "build-input-v1.json"
@@ -166,8 +202,7 @@ class CommitBoundT13Verifier(SubprocessT13Verifier):
             )
             trusted = build_input.get("build", {}).get("git_commit_sha")
             target_version = build_input.get("target", {}).get("version")
-            if (not isinstance(trusted, str) or len(trusted) != 40
-                    or any(ch not in "0123456789abcdef" for ch in trusted)
+            if (trusted != self.approved_code_sha
                     or not isinstance(target_version, str) or not target_version):
                 raise ValueError("trusted code identity missing")
             ancestor = subprocess.run(
@@ -177,7 +212,7 @@ class CommitBoundT13Verifier(SubprocessT13Verifier):
             if ancestor.returncode != 0:
                 raise ValueError("trusted code is not an ancestor")
             changed = subprocess.run(
-                ["git", "diff", "--name-only", "-z", trusted, request.evidence_commit_sha],
+                ["git", "diff", "--no-renames", "--name-only", "-z", trusted, request.evidence_commit_sha],
                 cwd=self.checkout, capture_output=True, check=False, timeout=5,
             )
             if changed.returncode != 0:
@@ -186,7 +221,8 @@ class CommitBoundT13Verifier(SubprocessT13Verifier):
             paths = [item.decode("utf-8") for item in changed.stdout.split(b"\0") if item]
             if not paths or any(not path.startswith(prefix) for path in paths):
                 raise ValueError("evidence commit changed protected paths")
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError,
+            facts = self._admission_evidence(input_path, build_input) if self.admission else None
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError,
                 subprocess.SubprocessError) as exc:
             return EvidenceVerdict(
                 False, ErrorCode.EVIDENCE_UNVERIFIED,
@@ -197,7 +233,7 @@ class CommitBoundT13Verifier(SubprocessT13Verifier):
             try:
                 result = subprocess.run(
                     [
-                        "python3", "scripts/verify-build-input.py", "--input", str(input_path),
+                        "python3", "-B", "scripts/verify-build-input.py", "--input", str(input_path),
                         "--repo-root", str(self.checkout), "--repository", self.trusted_repository,
                         "--commit", trusted, "--output", str(output),
                     ], cwd=self.checkout, text=True, capture_output=True, check=False,
@@ -218,5 +254,36 @@ class CommitBoundT13Verifier(SubprocessT13Verifier):
             evidence_commit_sha=request.evidence_commit_sha,
             target_version=target_version,
             snapshot_digest=bound.snapshot_digest,
-            plan_digest=bound.plan_digest,
+            plan_digest=bound.plan_digest, admission=facts,
+        )
+
+    def _admission_evidence(self, input_path: Path, build_input: dict) -> AdmissionEvidence:
+        sidecar = input_path.with_name("admission-v1.json")
+        if not sidecar.is_file() or sidecar.is_symlink() or sidecar.stat().st_size > 4096:
+            raise ValueError("missing evidence handoff")
+        handoff = json.loads(sidecar.read_text(encoding="utf-8"),
+                             object_pairs_hook=self._reject_duplicate_keys)
+        if not isinstance(handoff, dict) or set(handoff) != {
+            "device_id", "analysis_id", "scan_generation",
+        }:
+            raise ValueError("invalid evidence handoff")
+        rules = {
+            key: hashlib.sha256((self.checkout / "config" / filename).read_bytes()).hexdigest()
+            for key, filename in (("packages", "package-rules.yml"), ("providers", "thirdparty.yml"))
+        }
+        rules_digest = hashlib.sha256(
+            json.dumps(rules, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return AdmissionEvidence(
+            **handoff,
+            request_id=build_input["request_id"], repository=build_input["build"]["repository"],
+            build_input_id=build_input["build_input_id"], build_input_digest=build_input["digest"],
+            snapshot_id=build_input["snapshot"]["snapshot_id"],
+            snapshot_sha256=build_input["snapshot"]["file_sha256"],
+            plan_id=build_input["migration_plan"]["plan_id"],
+            plan_digest=build_input["migration_plan"]["plan_digest"],
+            resolution_digest=build_input["release"]["resolution_digest"],
+            official_index_digest=build_input["release"]["official_index_digest"],
+            rules_digest=rules_digest,
+            workflow_id=build_input["build"]["workflow"],
         )

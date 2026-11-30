@@ -10,15 +10,16 @@ import secrets
 import sqlite3
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .errors import ErrorCode, GatewayError
+from .evidence import EvidenceVerdict
 from .models import BuildRequest
 from .state import TaskStatus, ensure_t14a_transition, ensure_t14b_transition
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCRYPT_N = 1 << 14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -218,7 +219,39 @@ class GatewayStore:
                     );
                     CREATE INDEX IF NOT EXISTS analysis_receipts_expiry
                         ON analysis_receipts(expires_at);
-                    INSERT INTO gateway_meta(key, value) VALUES('schema_version', '3')
+                    CREATE TABLE IF NOT EXISTS build_admissions (
+                        admission_id TEXT PRIMARY KEY,
+                        analysis_id TEXT NOT NULL,
+                        device_id TEXT NOT NULL,
+                        request_id TEXT NOT NULL,
+                        build_input_id TEXT NOT NULL,
+                        build_input_digest TEXT NOT NULL,
+                        repository TEXT NOT NULL,
+                        evidence_commit_sha TEXT NOT NULL,
+                        trusted_code_commit_sha TEXT NOT NULL,
+                        workflow_id TEXT NOT NULL,
+                        snapshot_digest TEXT NOT NULL,
+                        plan_digest TEXT NOT NULL,
+                        target_version TEXT NOT NULL,
+                        evidence_json TEXT NOT NULL,
+                        expires_at INTEGER NOT NULL,
+                        UNIQUE(device_id, request_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS build_dispatch_grants (
+                        grant_id TEXT PRIMARY KEY,
+                        admission_id TEXT UNIQUE NOT NULL REFERENCES build_admissions(admission_id),
+                        workflow_id TEXT NOT NULL,
+                        issued_at INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL,
+                        revoked_at INTEGER
+                    );
+                    CREATE TABLE IF NOT EXISTS dispatch_intent_grants (
+                        intent_id TEXT PRIMARY KEY REFERENCES dispatch_intents(dispatch_intent_id),
+                        grant_id TEXT UNIQUE NOT NULL REFERENCES build_dispatch_grants(grant_id),
+                        attempted_at INTEGER,
+                        credential_id TEXT REFERENCES device_credentials(credential_id)
+                    );
+                    INSERT INTO gateway_meta(key, value) VALUES('schema_version', '4')
                         ON CONFLICT(key) DO NOTHING;
                     COMMIT;
                     """
@@ -262,6 +295,25 @@ class GatewayStore:
                     connection.execute(
                         "UPDATE gateway_meta SET value='3' WHERE key='schema_version' AND value='2'"
                     )
+                    version = connection.execute(
+                        "SELECT value FROM gateway_meta WHERE key='schema_version'"
+                    ).fetchone()
+                if version is not None and int(version["value"]) == 3:
+                    connection.execute("BEGIN IMMEDIATE")
+                    columns = {
+                        row["name"] for row in connection.execute(
+                            "PRAGMA table_info(dispatch_intent_grants)"
+                        )
+                    }
+                    if "credential_id" not in columns:
+                        connection.execute(
+                            """ALTER TABLE dispatch_intent_grants ADD COLUMN credential_id TEXT
+                               REFERENCES device_credentials(credential_id)"""
+                        )
+                    connection.execute(
+                        "UPDATE gateway_meta SET value='4' WHERE key='schema_version' AND value='3'"
+                    )
+                    connection.commit()
                     version = connection.execute(
                         "SELECT value FROM gateway_meta WHERE key='schema_version'"
                     ).fetchone()
@@ -427,6 +479,200 @@ class GatewayStore:
                 ).rowcount
         except sqlite3.Error as exc:
             raise self._storage_error(exc) from exc
+
+    @staticmethod
+    def _build_receipt(connection, identity: DeviceIdentity, analysis_id: str, now: int):
+        credential = connection.execute(
+            """SELECT 1 FROM device_credentials WHERE credential_id=? AND device_id=?
+               AND revoked_at IS NULL AND expires_at>?""",
+            (identity.credential_id, identity.device_id, now),
+        ).fetchone()
+        if credential is None:
+            raise GatewayError(ErrorCode.AUTH_INVALID, 401)
+        row = connection.execute(
+            "SELECT * FROM analysis_receipts WHERE analysis_id=? AND device_id=?",
+            (analysis_id, identity.device_id),
+        ).fetchone()
+        if row is None:
+            raise GatewayError(ErrorCode.ANALYSIS_NOT_FOUND, 404)
+        if row["expires_at"] <= now:
+            raise GatewayError(ErrorCode.ANALYSIS_EXPIRED, 410)
+        try:
+            binding = json.loads(row["binding_json"])
+        except (ValueError, RecursionError) as exc:
+            raise GatewayError(ErrorCode.BUILD_BLOCKED, 409) from exc
+        if not isinstance(binding, dict):
+            raise GatewayError(ErrorCode.BUILD_BLOCKED, 409)
+        result = binding.get("result")
+        if (binding.get("internal_contract") != "t14-analysis-v1"
+                or binding.get("device_id") != identity.device_id or not isinstance(result, dict)
+                or result.get("status") != "eligible" or result.get("blockers") != []
+                or result.get("dispatch_allowed") is not False or result.get("flash_ready") is not False
+                or result.get("expires_at") != row["expires_at"]):
+            raise GatewayError(ErrorCode.BUILD_BLOCKED, 409)
+        return row["expires_at"], binding
+
+    def check_build_receipt(self, identity: DeviceIdentity, analysis_id: str) -> None:
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN")
+                self._build_receipt(connection, identity, analysis_id, int(time.time()))
+        except sqlite3.Error as exc:
+            raise self._storage_error(exc) from exc
+
+    def record_build_admission(
+        self, identity: DeviceIdentity, analysis_id: str, request: BuildRequest,
+        verdict: EvidenceVerdict,
+    ) -> str:
+        facts = verdict.admission
+        if (not verdict.trusted or facts is None or not verdict.trusted_code_commit_sha
+                or verdict.evidence_commit_sha != request.evidence_commit_sha
+                or not verdict.target_version or not verdict.snapshot_digest):
+            raise GatewayError(ErrorCode.BUILD_BLOCKED, 409)
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                expires, receipt = self._build_receipt(
+                    connection, identity, analysis_id, int(time.time()),
+                )
+                result = receipt["result"]
+                expected = {
+                    **{key: result.get(key) for key in (
+                        "snapshot_id", "snapshot_sha256", "scan_generation", "plan_id",
+                        "plan_digest", "resolution_digest",
+                    )},
+                    "device_id": identity.device_id, "analysis_id": analysis_id,
+                    "request_id": request.request_id, "repository": request.repository,
+                    "build_input_id": request.build_input_id, "build_input_digest": request.build_input_digest,
+                    "official_index_digest": receipt.get("official_index_digest"),
+                    "rules_digest": receipt.get("rules_digest"),
+                }
+                if (any(not isinstance(value, str) or not value or getattr(facts, key) != value
+                        for key, value in expected.items())
+                        or facts.snapshot_id != f"urn:sha256:{verdict.snapshot_digest}"
+                        or facts.plan_digest != verdict.plan_digest):
+                    raise GatewayError(ErrorCode.ANALYSIS_MISMATCH, 409)
+                values = (analysis_id, identity.device_id, request.request_id, request.build_input_id,
+                          request.build_input_digest, request.repository, request.evidence_commit_sha,
+                          verdict.trusted_code_commit_sha, facts.workflow_id, verdict.snapshot_digest,
+                          facts.plan_digest, verdict.target_version,
+                          json.dumps(asdict(facts), sort_keys=True, separators=(",", ":")), expires)
+                old = connection.execute(
+                    "SELECT * FROM build_admissions WHERE device_id=? AND request_id=?",
+                    (identity.device_id, request.request_id),
+                ).fetchone()
+                if old is not None:
+                    if tuple(old)[1:] != values:
+                        raise GatewayError(ErrorCode.IDEMPOTENCY_CONFLICT, 409)
+                    return old["admission_id"]
+                admission_id = secrets.token_hex(24)
+                connection.execute(
+                    "INSERT INTO build_admissions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (admission_id, *values),
+                )
+                return admission_id
+        except sqlite3.Error as exc:
+            raise self._storage_error(exc) from exc
+
+    def admitted_build_verdict(self, device_id: str, request: BuildRequest) -> EvidenceVerdict:
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT * FROM build_admissions WHERE device_id=? AND request_id=?",
+                    (device_id, request.request_id),
+                ).fetchone()
+                if (row is None or row["expires_at"] <= int(time.time())
+                        or any(row[key] != getattr(request, key) for key in (
+                            "build_input_id", "build_input_digest", "repository", "evidence_commit_sha",
+                        ))):
+                    raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
+                return EvidenceVerdict(True, **{field: row[field] for field in (
+                    "trusted_code_commit_sha", "evidence_commit_sha", "target_version",
+                    "snapshot_digest", "plan_digest",
+                )})
+        except sqlite3.Error as exc:
+            raise self._storage_error(exc) from exc
+
+    def grant_build_dispatch(self, admission_id: str, workflow_id: str, expires_at: int) -> str:
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                now = int(time.time())
+                admission = connection.execute(
+                    "SELECT * FROM build_admissions WHERE admission_id=?", (admission_id,),
+                ).fetchone()
+                if (admission is None or admission["workflow_id"] != workflow_id
+                        or type(expires_at) is not int or not now < expires_at <= admission["expires_at"]):
+                    raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
+                existing = connection.execute(
+                    "SELECT * FROM build_dispatch_grants WHERE admission_id=?", (admission_id,),
+                ).fetchone()
+                if existing is not None:
+                    if existing["revoked_at"] is not None or existing["expires_at"] != expires_at:
+                        raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
+                    return existing["grant_id"]
+                grant_id = secrets.token_hex(24)
+                connection.execute(
+                    "INSERT INTO build_dispatch_grants VALUES (?, ?, ?, ?, ?, NULL)",
+                    (grant_id, admission_id, workflow_id, now, expires_at),
+                )
+                return grant_id
+        except sqlite3.Error as exc:
+            raise self._storage_error(exc) from exc
+
+    def revoke_build_dispatch(self, grant_id: str) -> None:
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "UPDATE build_dispatch_grants SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
+                    (int(time.time()), grant_id),
+                )
+        except sqlite3.Error as exc:
+            raise self._storage_error(exc) from exc
+
+    @staticmethod
+    def _require_dispatch_grant(connection, task: TaskRecord, now: int, *, credential_id: str,
+                                code: str, workflow: str, snapshot_digest: str,
+                                plan_digest: str, target_version: str) -> str:
+        row = connection.execute(
+            """SELECT g.grant_id FROM build_dispatch_grants g
+               JOIN build_admissions a USING (admission_id)
+               WHERE a.device_id=? AND a.request_id=? AND a.build_input_id=?
+                 AND a.build_input_digest=? AND a.repository=? AND a.evidence_commit_sha=?
+                 AND a.trusted_code_commit_sha=? AND a.workflow_id=? AND g.workflow_id=?
+                 AND a.snapshot_digest=? AND a.plan_digest=? AND a.target_version=?
+                 AND a.expires_at>? AND g.issued_at<=? AND g.expires_at>? AND g.revoked_at IS NULL
+                 AND EXISTS (SELECT 1 FROM device_credentials d WHERE d.device_id=a.device_id
+                             AND d.credential_id=? AND d.revoked_at IS NULL AND d.expires_at>?)""",
+            (task.device_id, task.request_id, task.build_input_id, task.build_input_digest,
+             task.repository, task.evidence_commit_sha, code, workflow, workflow,
+             snapshot_digest, plan_digest, target_version, now, now, now, credential_id, now),
+        ).fetchone()
+        if row is None:
+            raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
+        return row["grant_id"]
+
+    def _require_intent_grant(self, connection, task: TaskRecord,
+                              intent: sqlite3.Row, now: int, *,
+                              expected_credential_id: str | None = None) -> None:
+        linked = connection.execute(
+            "SELECT grant_id, credential_id FROM dispatch_intent_grants WHERE intent_id=?",
+            (intent["dispatch_intent_id"],),
+        ).fetchone()
+        if (linked is None or linked["credential_id"] is None
+                or expected_credential_id is not None and linked["credential_id"] != expected_credential_id
+                or any(intent[key] != getattr(task, key) for key in (
+                    "device_id", "request_id", "build_input_digest", "evidence_commit_sha",
+                )) or intent["expected_runtime_sha"] != task.evidence_commit_sha):
+            raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
+        grant = self._require_dispatch_grant(
+            connection, task, now, credential_id=linked["credential_id"], code=intent["trusted_code_commit_sha"],
+            workflow=intent["trusted_workflow_id"], snapshot_digest=intent["snapshot_digest"],
+            plan_digest=intent["plan_digest"], target_version=intent["target_version"],
+        )
+        if linked["grant_id"] != grant:
+            raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
 
     def issue_credential(self, device_id: str, *, ttl_seconds: int, now: int | None = None) -> str:
         if not device_id or len(device_id) > 128 or ttl_seconds <= 0:
@@ -747,10 +993,12 @@ class GatewayStore:
         )
 
     def create_dispatch_intent(
-        self, task: TaskRecord, *, trusted_code_commit_sha: str,
+        self, task: TaskRecord, *, credential_id: str, trusted_code_commit_sha: str,
         workflow_id: str, dispatch_ref: str, snapshot_digest: str,
         plan_digest: str, target_version: str, now: int | None = None,
     ) -> tuple[DispatchIntent, bool]:
+        if not credential_id:
+            raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
         external_task_id = self.external_task_id(task.internal_task_id)
         try:
             with self._connect() as connection:
@@ -765,6 +1013,11 @@ class GatewayStore:
                     connection.rollback()
                     raise GatewayError(ErrorCode.INTERNAL_ERROR, 500)
                 current = TaskRecord.from_row(current_row)
+                if any(getattr(current, key) != getattr(task, key) for key in (
+                    "device_id", "request_id", "build_input_id", "build_input_digest",
+                    "repository", "evidence_commit_sha",
+                )):
+                    raise GatewayError(ErrorCode.IDEMPOTENCY_CONFLICT, 409)
                 if timestamp >= current.expires_at:
                     connection.rollback()
                     raise GatewayError(ErrorCode.REQUEST_EXPIRED, 410)
@@ -785,11 +1038,20 @@ class GatewayStore:
                     if actual != expected:
                         connection.rollback()
                         raise GatewayError(ErrorCode.IDEMPOTENCY_CONFLICT, 409)
+                    if intent.dispatch_state == "PENDING":
+                        self._require_intent_grant(
+                            connection, current, row, timestamp, expected_credential_id=credential_id,
+                        )
                     connection.commit()
                     return intent, False
                 if current.status != TaskStatus.VALIDATED:
                     connection.rollback()
                     raise GatewayError(ErrorCode.BUILD_BLOCKED, 409)
+                grant = self._require_dispatch_grant(
+                    connection, current, timestamp, credential_id=credential_id, code=trusted_code_commit_sha,
+                    workflow=workflow_id, snapshot_digest=snapshot_digest,
+                    plan_digest=plan_digest, target_version=target_version,
+                )
                 intent_id = str(uuid.uuid4())
                 connection.execute(
                     """INSERT INTO dispatch_intents
@@ -804,6 +1066,10 @@ class GatewayStore:
                      trusted_code_commit_sha, workflow_id, dispatch_ref,
                      current.evidence_commit_sha, snapshot_digest, plan_digest,
                      target_version),
+                )
+                connection.execute(
+                    "INSERT INTO dispatch_intent_grants (intent_id, grant_id, credential_id) VALUES (?, ?, ?)",
+                    (intent_id, grant, credential_id),
                 )
                 self._transition_in_transaction(
                     connection, current, TaskStatus.DISPATCH_PENDING, timestamp
@@ -861,6 +1127,7 @@ class GatewayStore:
                 if timestamp >= task.expires_at:
                     connection.rollback()
                     raise GatewayError(ErrorCode.REQUEST_EXPIRED, 410)
+                self._require_intent_grant(connection, task, row, timestamp)
                 connection.execute(
                     """UPDATE dispatch_intents SET dispatch_state='DISPATCHING',
                        dispatch_requested_at=?, version=version+1
@@ -879,8 +1146,8 @@ class GatewayStore:
     def authorize_dispatch_attempt(
         self, intent_id: str, *, now: int | None = None,
     ) -> DispatchIntent:
-        """Atomically fail expiry immediately before the external side effect."""
-        expired = False
+        """Consume the independently approved attempt immediately before dispatch."""
+        failure = None
         try:
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
@@ -891,28 +1158,44 @@ class GatewayStore:
                 if row is None or row["dispatch_state"] != "DISPATCHING":
                     connection.rollback()
                     raise GatewayError(ErrorCode.DISPATCH_UNKNOWN, 409)
+                attempted = connection.execute(
+                    "SELECT attempted_at FROM dispatch_intent_grants WHERE intent_id=?", (intent_id,),
+                ).fetchone()
+                if attempted is not None and attempted["attempted_at"] is not None:
+                    raise GatewayError(ErrorCode.DISPATCH_UNKNOWN, 409)
                 task = TaskRecord.from_row(connection.execute(
                     "SELECT * FROM build_tasks WHERE internal_task_id=?",
                     (row["internal_task_id"],),
                 ).fetchone())
                 if timestamp >= task.expires_at:
+                    failure = GatewayError(ErrorCode.REQUEST_EXPIRED, 410)
+                else:
+                    try:
+                        self._require_intent_grant(connection, task, row, timestamp)
+                    except GatewayError as exc:
+                        failure = exc
+                if failure is not None:
                     connection.execute(
                         """UPDATE dispatch_intents
                            SET dispatch_state='FAILED', failure_code=?, version=version+1
                            WHERE dispatch_intent_id=? AND dispatch_state='DISPATCHING'""",
-                        (ErrorCode.REQUEST_EXPIRED.value, intent_id),
+                        (failure.code.value, intent_id),
                     )
                     self._transition_in_transaction(
                         connection, task, TaskStatus.FAILED, timestamp,
-                        failure_code=ErrorCode.REQUEST_EXPIRED,
+                        failure_code=failure.code,
                     )
-                    expired = True
+                else:
+                    connection.execute(
+                        "UPDATE dispatch_intent_grants SET attempted_at=? WHERE intent_id=?",
+                        (timestamp, intent_id),
+                    )
                 result = connection.execute(
                     "SELECT * FROM dispatch_intents WHERE dispatch_intent_id=?", (intent_id,)
                 ).fetchone()
                 connection.commit()
-            if expired:
-                raise GatewayError(ErrorCode.REQUEST_EXPIRED, 410)
+            if failure is not None:
+                raise failure
             return DispatchIntent.from_row(result)
         except GatewayError:
             raise

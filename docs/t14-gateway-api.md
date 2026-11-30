@@ -441,3 +441,13 @@ Discard a delayed reply after a scan or target change. Implement read-only
 display first. Device-bound immutable build evidence admission, explicit
 dispatch authorization, task recovery, logs and verified artifact delivery
 are separate steps.
+
+## Device-bound build admission
+
+Dispatch-enabled submissions additionally require a server-side T13
+admission matching the authenticated device and exact BuildRequest.
+Creating or executing a durable dispatch intent also requires a separate
+current operator grant for the exact admission and workflow. The client
+does not supply these objects in the request. A missing admission or grant
+returns the stable `DISPATCH_NOT_AUTHORIZED` error. See the
+[T16 admission contract](t16-build-evidence-admission.md).

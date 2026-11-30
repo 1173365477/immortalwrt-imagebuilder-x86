@@ -329,14 +329,14 @@ def test_t14b_code_ancestor_and_evidence_commit_are_separate(tmp_path, monkeypat
         build_input_digest=value["digest"], repository=REPOSITORY,
         evidence_commit_sha=evidence,
     )
-    verifier = CommitBoundT13Verifier(repo, REPOSITORY)
+    verifier = CommitBoundT13Verifier(repo, REPOSITORY, approved_code_sha=trusted)
     verdict = verifier.verify(request)
     assert verdict.trusted is True
     assert verdict.trusted_code_commit_sha == trusted
     assert verdict.evidence_commit_sha == evidence
 
     resolved = EvidenceResolver(
-        LocalRepositoryFetcher(REPOSITORY, repo), repository=REPOSITORY
+        LocalRepositoryFetcher(REPOSITORY, repo), repository=REPOSITORY, approved_code_sha=trusted
     ).verify(request)
     assert resolved.trusted is True
 
