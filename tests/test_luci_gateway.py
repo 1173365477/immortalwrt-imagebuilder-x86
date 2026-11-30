@@ -308,24 +308,33 @@ process.stdout.write(JSON.stringify(state.result && state.result.status));
     }) == {"match": "blocked", "out_of_order": "eligible"}.get(event)
 
 
-def test_view_loads_independent_session_permissions():
+@pytest.mark.parametrize("grants,expected", [
+    ({"scan": True}, [True, False, False]),
+    ({"analyze": True}, [False, True, False]),
+    ({"build_submit": True}, [False, False, True]),
+    ({"scan": "true", "analyze": 1}, [False, False, False]),
+    (None, [False, False, False]),
+])
+def test_view_loads_independent_session_permissions(grants, expected):
     program = r"""
 const fs = require('fs'), assert = require('node:assert/strict');
-const rpc = {declare: spec => async (...args) => {
-  if (spec.method !== 'access') return {};
-  assert.equal(spec.object, 'session');
-  const [scope, object, method] = args;
-  assert.equal(scope, 'ubus');
-  assert.equal(object, 'smart_upgrade');
-  if (method === 'scan') return true;
-  if (method === 'analyze') return false;
-  if (method === 'build_submit') throw new Error('session expired');
-  throw new Error('unexpected permission');
+const grants = JSON.parse(fs.readFileSync(0));
+let accessCalls = 0;
+const rpc = {declare: spec => async () => {
+  if (spec.object === 'session') {
+    accessCalls++;
+    throw new Error('Permission denied');
+  }
+  return {};
 }};
-const view = new Function('rpc','view',fs.readFileSync(process.argv[2], 'utf8'))(rpc, {extend:x=>x});
-view.load().then(data => process.stdout.write(JSON.stringify(data.slice(4))));
+const L = {env: {nodespec: {smart_upgrade_writes: grants}}};
+const view = new Function('L','rpc','view',fs.readFileSync(process.argv[2], 'utf8'))(L, rpc, {extend:x=>x});
+view.load().then(data => {
+  assert.equal(accessCalls, 0);
+  process.stdout.write(JSON.stringify(data.slice(4)));
+});
 """
-    assert run_node(program, {}) == [True, False, False]
+    assert run_node(program, grants) == expected
 
 
 @pytest.mark.parametrize("event", ["match", "denied", "clock_slow", "clock_fast", "delayed",

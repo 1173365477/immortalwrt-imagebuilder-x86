@@ -21,13 +21,9 @@ var callArtifact = rpc.declare({ object: 'smart_upgrade', method: 'build_artifac
 var callBuildLogs = rpc.declare({ object: 'smart_upgrade', method: 'build_logs', expect: {} });
 var callBuildSubmit = rpc.declare({ object: 'smart_upgrade', method: 'build_submit', params: [ 'confirmation', 'action' ], expect: {} });
 
-var callAccess = rpc.declare({ object: 'session', method: 'access',
-	params: [ 'scope', 'object', 'function' ], expect: { access: false } });
-
 function canCall(method) {
-	return callAccess('ubus', 'smart_upgrade', method).then(function(access) {
-		return access === true;
-	}).catch(function() { return false; });
+	var writes = L.env.nodespec && L.env.nodespec.smart_upgrade_writes;
+	return !!writes && writes[method] === true;
 }
 
 function rpcFallback(error) {

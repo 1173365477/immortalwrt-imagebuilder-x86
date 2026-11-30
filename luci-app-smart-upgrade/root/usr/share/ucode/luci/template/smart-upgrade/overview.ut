@@ -1,0 +1,22 @@
+{%
+	// Resolve only this session's three UI hints. rpcd authorizes each actual call.
+	let writes = {};
+	for (let method in [ 'scan', 'analyze', 'build_submit' ]) {
+		writes[method] = false;
+		if (ctx.authsession) {
+			try {
+				let result = ubus.call('session', 'access', {
+					ubus_rpc_session: ctx.authsession,
+					scope: 'ubus', object: 'smart_upgrade', function: method
+				});
+				writes[method] = result?.access === true;
+			}
+			catch (e) {}
+		}
+	}
+
+	include('view', {
+		view: 'smart-upgrade/overview',
+		dispatched: { ...dispatched, smart_upgrade_writes: writes }
+	});
+%}
