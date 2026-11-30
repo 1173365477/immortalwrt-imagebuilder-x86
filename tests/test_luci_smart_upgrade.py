@@ -362,7 +362,7 @@ def test_rpc_lists_only_fixed_read_only_contract():
     assert json.loads(result.stdout) == {
         "status": {}, "scan": {}, "snapshot": {}, "plan": {}, "report": {},
         "targets": {}, "snapshot_identity": {},
-        "build_candidate": {}, "build_status": {}, "build_logs": {},
+        "build_candidate": {}, "build_status": {}, "build_logs": {}, "build_artifact": {},
         "build_submit": {"confirmation": "string", "action": "string"},
         "analyze": {"target_ref": "string", "snapshot_id": "string",
                     "scan_generation": "string", "snapshot_sha256": "string"},
@@ -1101,7 +1101,7 @@ def test_acl_separates_read_methods_from_scan_permission():
     acl = policy["luci-app-smart-upgrade"]
     assert acl["read"]["ubus"]["smart_upgrade"] == [
         "status", "snapshot", "plan", "report", "snapshot_identity", "targets",
-        "build_candidate", "build_status", "build_logs",
+        "build_candidate", "build_status", "build_logs", "build_artifact",
     ]
     assert acl["write"]["ubus"]["smart_upgrade"] == ["scan"]
     analysis = policy["luci-app-smart-upgrade-analysis"]
@@ -1212,6 +1212,8 @@ def test_build_rpc_retains_scan_identity_and_status_does_not_require_current_sna
     env["SMART_UPGRADE_GATEWAY_CLIENT"] = str(helper)
     assert invoke("build_status")["available"]
     assert json.loads(observed.read_text()) == [["build_status"], {}]
+    assert invoke("build_artifact")["available"]
+    assert json.loads(observed.read_text()) == [["build_artifact"], {}]
     assert invoke("build_logs")["available"]
     assert json.loads(observed.read_text()) == [["build_logs"], {}]
     assert invoke("build_candidate")["error_code"] == "SNAPSHOT_UNVERIFIED"
