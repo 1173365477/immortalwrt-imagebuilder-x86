@@ -17,6 +17,7 @@ var callAnalyze = rpc.declare({ object: 'smart_upgrade', method: 'analyze', para
 
 var callBuildCandidate = rpc.declare({ object: 'smart_upgrade', method: 'build_candidate', expect: {} });
 var callBuildStatus = rpc.declare({ object: 'smart_upgrade', method: 'build_status', expect: {} });
+var callBuildLogs = rpc.declare({ object: 'smart_upgrade', method: 'build_logs', expect: {} });
 var callBuildSubmit = rpc.declare({ object: 'smart_upgrade', method: 'build_submit', params: [ 'confirmation', 'action' ], expect: {} });
 
 function rpcFallback(error) {
@@ -88,6 +89,7 @@ function expiryText(expiresAt) {
 
 function buildPanel() {
 	var candidate = null, pending = false, candidateSequence = 0, statusSequence = 0;
+	var tracking = null, logSequence = 0;
 	var button = E('button', { 'class': 'cbi-button cbi-button-action', 'type': 'button', 'disabled': true },
 		_('Submit build request'));
 	var refresh = E('button', { 'class': 'cbi-button', 'type': 'button' }, _('Refresh build status'));
@@ -95,6 +97,9 @@ function buildPanel() {
 		_('Retry recorded request'));
 	var status = E('p', { 'role': 'status', 'aria-live': 'polite' });
 	var feedback = E('p', { 'role': 'status', 'aria-live': 'polite' });
+	var logButton = E('button', { 'class': 'cbi-button', 'type': 'button', 'disabled': true }, _('Load build logs'));
+	var logStatus = E('p', { 'role': 'status', 'aria-live': 'polite' });
+	var logText = E('pre', { 'class': 'smart-upgrade-report', 'hidden': true });
 	var unavailable = _('Build status unavailable. Refresh to check the recorded request.');
 
 	function showCandidate(reply) {
@@ -116,17 +121,57 @@ function buildPanel() {
 
 	function loadStatus() {
 		var sequence = ++statusSequence;
+		clearLogs();
 		return callBuildStatus().catch(function() { return null; }).then(function(reply) {
 			if (sequence !== statusSequence)
 				return;
-			if (reply && reply.available === true)
+			if (reply && reply.available === true) {
 				status.textContent = _('Gateway build status') + ' · ' + reply.status;
-			else if (reply && reply.error_code === 'BUILD_NOT_TRACKED')
+				if (typeof reply.tracking_ref === 'string' && /^[a-f0-9]{64}$/.test(reply.tracking_ref)) {
+					tracking = reply.tracking_ref;
+					logButton.disabled = false;
+				}
+			} else if (reply && reply.error_code === 'BUILD_NOT_TRACKED')
 				status.textContent = _('No recorded build request.');
 			else if (reply && reply.error_code === 'BUILD_TASK_NOT_FOUND')
 				status.textContent = _('The Gateway has not confirmed the recorded request.');
 			else
 				status.textContent = unavailable;
+		});
+	}
+
+	function clearLogs() {
+		++logSequence;
+		tracking = null;
+		logButton.disabled = true;
+		logText.textContent = '';
+		logText.hidden = true;
+		logStatus.textContent = '';
+	}
+
+	function loadLogs() {
+		if (!tracking)
+			return;
+		var sequence = ++logSequence;
+		var requested = tracking;
+		logText.textContent = '';
+		logText.hidden = true;
+		logStatus.textContent = _('Loading build logs…');
+		return callBuildLogs().catch(function() { return null; }).then(function(reply) {
+			if (sequence !== logSequence || requested !== tracking)
+				return;
+			if (!reply || reply.available !== true || reply.tracking_ref !== requested ||
+			    reply.dispatch_allowed !== false || reply.flash_ready !== false ||
+			    typeof reply.truncated !== 'boolean' || !Array.isArray(reply.lines) ||
+			    !reply.lines.every(function(line) { return typeof line === 'string'; })) {
+				logStatus.textContent = reply && reply.error_code === 'GATEWAY_LIMITED' ?
+					_('Build logs unavailable. The Gateway request limit was reached.') : _('Build logs unavailable.');
+				return;
+			}
+			logText.textContent = reply.lines.join('\n');
+			logText.hidden = reply.lines.length === 0;
+			logStatus.textContent = reply.truncated ? _('Build logs truncated.') :
+				(reply.lines.length ? '' : _('No build log lines available.'));
 		});
 	}
 
@@ -137,6 +182,7 @@ function buildPanel() {
 		pending = true;
 		++candidateSequence;
 		++statusSequence;
+		clearLogs();
 		showCandidate(null);
 		status.textContent = _('Submitting build request…');
 		feedback.textContent = '';
@@ -151,11 +197,12 @@ function buildPanel() {
 	button.addEventListener('click', function() { return submit('submit'); });
 	retry.addEventListener('click', function() { return submit('retry'); });
 	refresh.addEventListener('click', loadStatus);
+	logButton.addEventListener('click', loadLogs);
 	loadCandidate();
 	loadStatus();
 	return {
 		node: section(_('Gateway build request'), _('A current admitted request and independent Gateway authorization are required.'), [
-			button, retry, refresh, status, feedback
+			button, retry, refresh, status, feedback, logButton, logStatus, logText
 		]),
 		check: loadCandidate,
 		invalidateCandidate: function() {

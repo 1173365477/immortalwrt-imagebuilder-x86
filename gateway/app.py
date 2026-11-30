@@ -600,10 +600,6 @@ def create_app(
         task = store.get_task(identity.device_id, request_id)
         if t14b_service is None:
             raise GatewayError(ErrorCode.EVIDENCE_NOT_FOUND, 404)
-        lines, truncated = await run_external(t14b_service.logs, task)
-        return LogResponse(
-            request_id=task.request_id, lines=lines, truncated=truncated,
-            flash_ready=False,
-        )
+        return await run_external(t14b_service.logs, task)
 
     return app

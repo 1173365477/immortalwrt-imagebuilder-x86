@@ -3,7 +3,7 @@
 		"description": "View read-only Smart Upgrade evidence and start a read-only scan",
 		"read": {
 			"ubus": {
-				"smart_upgrade": [ "status", "snapshot", "plan", "report", "snapshot_identity", "targets", "build_candidate", "build_status" ]
+				"smart_upgrade": [ "status", "snapshot", "plan", "report", "snapshot_identity", "targets", "build_candidate", "build_status", "build_logs" ]
 			}
 		},
 		"write": {

@@ -70,9 +70,14 @@ class ArtifactResponse(BaseModel):
 class LogResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    device_id: str
     request_id: str
+    internal_task_id: str
+    github_run_id: int = Field(gt=0)
+    github_run_attempt: int = Field(gt=0)
     lines: list[str]
     truncated: bool
+    dispatch_allowed: Literal[False] = False
     flash_ready: Literal[False] = False
 
 

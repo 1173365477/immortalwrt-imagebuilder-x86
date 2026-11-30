@@ -19,6 +19,10 @@ from urllib.parse import urlsplit
 DIRECTORY = "/etc/smart-upgrade"
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 MAX_REPLY = 32 * 1024
+MAX_LOG_REPLY = 256 * 1024
+MAX_LOG_TEXT = 64 * 1024
+MAX_LOG_LINES = 1000
+MAX_LOG_RPC_TEXT = 24 * 1024
 DEADLINE = 15
 BUILD_STATE = "build-requests.json"
 MAX_TRACKED = 32
@@ -33,6 +37,7 @@ REQUEST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 COMMIT = re.compile(r"[a-f0-9]{40}")
 TASK_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+LOG_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 FLAGS = {"dispatch_allowed": False, "flash_ready": False}
 HEX = re.compile(r"[a-f0-9]{64}")
 REF = re.compile(r"[a-f0-9]{48}")
@@ -49,6 +54,7 @@ BLOCKERS = {
 RISK = {"same_physical_disk", "different_physical_disk", "unknown"}
 COUNTS = {"installed", "keep", "replace", "skip", "review", "block"}
 MESSAGES = {
+    "BUILD_LOGS_UNAVAILABLE": "No current verified build logs are available",
     "BUILD_HANDOFF_UNAVAILABLE": "No current admitted build request is available",
     "BUILD_REQUEST_CONFLICT": "The stored build request does not match the current handoff",
     "BUILD_TRACKING_UNAVAILABLE": "Build request tracking is unavailable",
@@ -145,6 +151,8 @@ def exchange(endpoint, bearer, path, data):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=CA_BUNDLE)
     connection = http.client.HTTPSConnection(*endpoint, timeout=DEADLINE, context=context)
+    is_log = path.endswith("/logs")
+    max_reply = MAX_LOG_REPLY if is_log else MAX_REPLY
     headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
     try:
         if data is None:
@@ -155,6 +163,8 @@ def exchange(endpoint, bearer, path, data):
         response = connection.getresponse()
         accepted = (200, 201) if path == "/builds" else (200,)
         if response.status not in accepted:
+            if is_log and response.status in (404, 409, 410):
+                raise Unavailable("BUILD_LOGS_UNAVAILABLE")
             if response.status == 404 and path.startswith("/builds/"):
                 raise Unavailable("BUILD_TASK_NOT_FOUND")
             if response.status == 409 and path == "/builds":
@@ -168,10 +178,10 @@ def exchange(endpoint, bearer, path, data):
             raise Unavailable("GATEWAY_UNAVAILABLE")
         if (response.headers.get_content_type() != "application/json"
                 or response.getheader("Content-Encoding", "identity").lower() != "identity"
-                or response.length is not None and response.length > MAX_REPLY):
+                or response.length is not None and response.length > max_reply):
             raise Unavailable("GATEWAY_RESPONSE_INVALID")
-        raw = response.read(MAX_REPLY + 1)
-        if len(raw) > MAX_REPLY or response.length not in (None, 0):
+        raw = response.read(max_reply + 1)
+        if len(raw) > max_reply or response.length not in (None, 0):
             raise Unavailable("GATEWAY_RESPONSE_INVALID")
         try:
             return strict_json(raw)
@@ -325,20 +335,52 @@ def build_reply(reply, request):
     return {"status": reply["status"]}
 
 
+def build_log_reply(reply, task, config):
+    identity = ("request_id", "internal_task_id", "github_run_id", "github_run_attempt")
+    lines = reply.get("lines")
+    if (any(reply.get(key) is not False for key in FLAGS)
+            or reply.get("device_id") != config["device_id"]
+            or any(type(reply.get(key)) is not type(task[key]) or reply[key] != task[key] for key in identity)
+            or type(reply.get("truncated")) is not bool
+            or not isinstance(lines, list) or len(lines) > MAX_LOG_LINES
+            or any(not isinstance(line, str) or len(line) > 1000 or LOG_CONTROL.search(line)
+                   or config["bearer"] in line for line in lines)
+            or sum(len(line.encode("utf-8")) for line in lines) > MAX_LOG_TEXT):
+        raise Unavailable("GATEWAY_RESPONSE_INVALID")
+    visible = []
+    used = 0
+    for line in lines:
+        # Count the final JSON escape overhead as well as line delimiters.
+        used += len(json.dumps(line)) + 1
+        if used > MAX_LOG_RPC_TEXT:
+            break
+        visible.append(line)
+    return {"lines": visible, "truncated": reply["truncated"] or len(visible) != len(lines)}
+
+
 def build_operation(method, config, endpoint, subject, params, directory):
     # Both the device identity and origin are fixed for all locally tracked requests.
     owner = [config["device_id"], *endpoint]
-    if method == "build_status":
+    if method in {"build_status", "build_logs"}:
         state = read_tracking(directory, owner)
         if state["latest"] is None:
             raise Unavailable("BUILD_NOT_TRACKED")
         entry = state["requests"][state["latest"]]
         request = entry["request"]
-        reply = exchange(endpoint, config["bearer"], "/builds/" + request["request_id"], None)
-        if (read_tracking(directory, owner)["latest"] != state["latest"]
+        path = "/builds/" + request["request_id"]
+        task = exchange(endpoint, config["bearer"], path, None)
+        result = build_reply(task, request)
+        if method == "build_logs":
+            if any(type(task.get(key)) is not int or task[key] <= 0
+                   for key in ("github_run_id", "github_run_attempt")):
+                raise Unavailable("BUILD_LOGS_UNAVAILABLE")
+            reply = exchange(endpoint, config["bearer"], path + "/logs", None)
+            result = build_log_reply(reply, task, config)
+        current = read_tracking(directory, owner)
+        if (current["latest"] != state["latest"] or current["requests"].get(state["latest"]) != entry
                 or read_private(directory, "gateway.json") != config):
             raise Unavailable("BUILD_REQUEST_CONFLICT")
-        return {"tracking_ref": entry["confirmation"], **build_reply(reply, request)}
+        return {"tracking_ref": entry["confirmation"], **result}
 
     if (not matches(ID, subject.get("snapshot_id"))
             or not matches(GENERATION, subject.get("scan_generation"))
@@ -423,7 +465,7 @@ def invoke(method, subject, raw, directory):
             or not matches(MACHINE, config["device_id"]) or not matches(TOKEN, config["bearer"])):
         raise ValueError("invalid Gateway configuration")
     endpoint = origin(config["url"])
-    if method in {"build_candidate", "build_submit", "build_status"}:
+    if method in {"build_candidate", "build_submit", "build_status", "build_logs"}:
         return {"available": True, **FLAGS, **build_operation(method, config, endpoint, subject, params, directory)}
     if method == "targets":
         reply = exchange(endpoint, config["bearer"], "/targets", None)
@@ -464,7 +506,7 @@ def main():
         subject = dict(zip(("snapshot_id", "scan_generation", "snapshot_sha256"), sys.argv[2:]))
         raw = sys.stdin.buffer.read(2049)
         if len(raw) > 2048 or (method, len(sys.argv)) not in {
-            ("targets", 2), ("analyze", 5), ("build_status", 2),
+            ("targets", 2), ("analyze", 5), ("build_status", 2), ("build_logs", 2),
             ("build_candidate", 5), ("build_submit", 5),
         }:
             raise Unavailable("INVALID_REQUEST")

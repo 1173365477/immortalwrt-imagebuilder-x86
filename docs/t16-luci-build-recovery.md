@@ -39,6 +39,7 @@ initiating credential. The handoff creates no grant.
 | `build_candidate` | Existing Smart Upgrade read group | Empty. Reads local evidence and returns a confirmation and a submit or retry action when current. |
 | `build_submit` | Separate `luci-app-smart-upgrade-build` write group | Only `confirmation` and an explicit `action` of `submit` or `retry`. Sends `POST /builds` if all local gates pass. |
 | `build_status` | Existing Smart Upgrade read group | Empty. Reads the latest tracked request and queries `GET /builds/{request_id}`. |
+| `build_logs` | Existing Smart Upgrade read group | Empty. Reads bounded log text for the latest verified task and run attempt. |
 
 First submission writes the full immutable request, bound to the configured
 device and origin, to a mode 0600 journal under the private configuration
@@ -67,9 +68,26 @@ errors. The browser sequences status queries and drops superseded results.
 Public render and RPC states retain `flash_ready=false` and
 `dispatch_allowed=false`.
 
+## Build logs
+
+An explicit log refresh reads the tracked task over HTTPS and checks the
+complete immutable request. The helper requires a bound Run ID and Attempt,
+then compares the log response against the configured device and that task's
+request ID, internal task ID, Run ID and Attempt. It rechecks the local
+tracking entry and Gateway configuration before returning. The browser sends
+no identity parameters and renders only the returned lines as text. Starting a newer log or task status
+query invalidates older log results.
+
+The Gateway limits redacted output to 1,000 lines and 64 KiB of text and
+reports clipping. The helper accepts at most 256 KiB of log-response JSON
+and caps the escaped line payload returned to the browser at 24 KiB,
+preserving an upstream truncation flag or setting it when it clips locally.
+Missing or inconsistent identity, unexpected control characters, and
+non-JSON responses are rejected. The raw GitHub archive stays server-side.
+
 ## Deployment coverage
 
 Tests do not provision production handoffs or grants, modify a router, or run a
 real dispatch or firmware build. Full SDK compilation, a target-device rpcd
 permission check and production provisioning remain deployment validation.
-Log and artifact delivery are outside this PR.
+Artifact delivery remains outside this scope.

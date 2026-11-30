@@ -1142,6 +1142,12 @@ def test_api_dispatch_artifact_logs_and_device_isolation(tmp_path):
         assert client.get("/builds/request-001/logs", headers=headers_b).status_code == 404
         logs = client.get("/builds/request-001/logs", headers=headers_a).json()
         assert "secret" not in json.dumps(logs).lower()
+        assert logs == {
+            "device_id": "router-a", "request_id": "request-001", "internal_task_id": created.json()["internal_task_id"],
+            "github_run_id": 101, "github_run_attempt": 1,
+            "lines": ["build ok", "Authorization=[REDACTED]"], "truncated": False,
+            "dispatch_allowed": False, "flash_ready": False,
+        }
         task = app.state.store.get_task("router-a", "request-001")
         task = app.state.store.transition_task(task.internal_task_id, TaskStatus.RUNNING, allow_t14b=True)
         task = app.state.store.transition_task(task.internal_task_id, TaskStatus.VERIFYING_ARTIFACT, allow_t14b=True)
@@ -1284,6 +1290,17 @@ def test_log_archive_is_bounded_sanitized_and_binary_safe():
         sanitize_log_archive(log_zip(b"hidden", name="jobs/data.bin"))
 
 
+@pytest.mark.parametrize(("raw", "limits", "expected"), [
+    (b"one\ntwo\nthree", LogLimits(output_lines=2), ["one", "two"]),
+    (b"one\ntwo", LogLimits(output_bytes=5), ["one"]),
+    (b"x" * 980 + b" Authorization: Bearer synthetic-canary", LogLimits(),
+     [("x" * 980 + " Authorization=[REDACTED]")[:1000]]),
+])
+def test_log_truncation_is_explicit_and_redaction_precedes_clipping(raw, limits, expected):
+    lines, truncated = sanitize_log_archive(log_zip(raw), limits=limits)
+    assert truncated and lines == expected
+
+
 def test_logs_require_exact_run_attempt_identity(tmp_path):
     store, _, api, worker = service(tmp_path)
     task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
@@ -1291,6 +1308,51 @@ def test_logs_require_exact_run_attempt_identity(tmp_path):
     with pytest.raises(GatewayError) as raised:
         worker.logs(task)
     assert raised.value.code == ErrorCode.RUN_IDENTITY_MISMATCH
+
+
+@pytest.mark.parametrize("field", ["id", "run_attempt"])
+@pytest.mark.parametrize("case", ["true", "false", "missing", "zero", "negative", "numeric_string",
+                                  "positive_mismatch", "positive_match"])
+def test_log_archive_read_requires_positive_integer_run_metadata(tmp_path, field, case):
+    store, _, api, worker = service(tmp_path)
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
+    run = api.runs[0]
+    metadata = {
+        "id": run.run_id, "run_attempt": run.run_attempt, "repository": {"full_name": REPOSITORY},
+        "path": WORKFLOW, "event": run.event, "head_sha": run.head_sha,
+        "head_branch": run.dispatch_ref, "display_title": f"gateway-{run.external_task_id}-{run.build_input_digest}",
+        "status": run.status,
+    }
+    if case == "missing":
+        del metadata[field]
+    else:
+        metadata[field] = {
+            "true": True, "false": False, "zero": 0, "negative": -1,
+            "numeric_string": str(metadata[field]), "positive_mismatch": metadata[field] + 1,
+            "positive_match": metadata[field],
+        }[case]
+
+    transport = FakeTransport([
+        HTTPResult(200, {}, json.dumps(metadata).encode()),
+        HTTPResult(200, {}, log_zip(b"build ok\n")),
+    ])
+    worker.github = GitHubRESTClient(transport, repository=REPOSITORY)
+    if case == "positive_match":
+        response = worker.logs(task)
+        assert (response.github_run_id, response.github_run_attempt) == (run.run_id, run.run_attempt)
+        assert response.lines == ["build ok"]
+        assert [path for _, path, *_ in transport.calls][1:] == [
+            f"/repos/{REPOSITORY}/actions/runs/{run.run_id}/attempts/{run.run_attempt}/logs"
+        ]
+    else:
+        with pytest.raises(GatewayError) as raised:
+            worker.logs(task)
+        expected = (ErrorCode.RUN_IDENTITY_MISMATCH if case == "positive_mismatch"
+                    else ErrorCode.UPSTREAM_UNAVAILABLE)
+        assert raised.value.code == expected
+        assert [path for _, path, *_ in transport.calls] == [
+            f"/repos/{REPOSITORY}/actions/runs/{run.run_id}"
+        ]
 
 
 def test_rest_client_uses_attempt_specific_log_endpoint():
