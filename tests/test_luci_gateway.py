@@ -769,6 +769,7 @@ const rpc = {declare: spec => (...args) => {
   throw new Error('Unexpected RPC method ' + spec.method);
 }};
 function E(tag, attrs, text) {
+  if (Array.isArray(text)) assert.ok(!text.some(Array.isArray), 'LuCI expects a flat child list');
   const node = {tag, attrs, textContent:text, events:{}, addEventListener(k, fn) { this.events[k] = fn; },
                 set innerHTML(value) { throw new Error('Unexpected HTML rendering'); }};
   nodes.push(node);

@@ -50,9 +50,8 @@ function badge(value) {
 function section(title, description, content) {
 	return E('section', { 'class': 'cbi-section smart-upgrade-section' }, [
 		E('h2', {}, title),
-		description ? E('p', { 'class': 'smart-upgrade-description' }, description) : '',
-		content
-	]);
+		description ? E('p', { 'class': 'smart-upgrade-description' }, description) : ''
+	].concat(content));
 }
 
 function keyValueTable(rows) {
@@ -532,7 +531,7 @@ return view.extend({
 			E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', {
 					'class': 'btn cbi-button cbi-button-action',
-					'disabled': !canScan || status.scan_status === 'running',
+					'disabled': !canScan || status.scan_status === 'running' ? 'disabled' : null,
 					'click': ui.createHandlerFn(this, 'handleScan')
 				}, status.scan_status === 'running' ? _('Scanning…') : _('Start read-only scan'))
 			])
