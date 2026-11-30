@@ -3,7 +3,7 @@
 		"description": "View read-only Smart Upgrade evidence and start a read-only scan",
 		"read": {
 			"ubus": {
-				"smart_upgrade": [ "status", "snapshot", "plan", "report", "snapshot_identity", "targets" ]
+				"smart_upgrade": [ "status", "snapshot", "plan", "report", "snapshot_identity", "targets", "build_candidate", "build_status" ]
 			}
 		},
 		"write": {
@@ -17,6 +17,14 @@
 		"write": {
 			"ubus": {
 				"smart_upgrade": [ "analyze" ]
+			}
+		}
+	},
+	"luci-app-smart-upgrade-build": {
+		"description": "Submit or explicitly retry an admitted Gateway build request",
+		"write": {
+			"ubus": {
+				"smart_upgrade": [ "build_submit" ]
 			}
 		}
 	}

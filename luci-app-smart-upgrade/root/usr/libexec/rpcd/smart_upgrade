@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# rpcd exec provider for fixed, read-only Smart Upgrade operations.
+# rpcd exec provider for Smart Upgrade evidence and Gateway requests.
 set -eu
 
 umask 077
@@ -35,7 +35,7 @@ MAX_MANIFEST_BYTES=131072
 
 case "${1:-}" in
 list)
-	printf '%s\n' '{"status":{},"scan":{},"snapshot":{},"plan":{},"report":{},"snapshot_identity":{},"targets":{},"analyze":{"target_ref":"string","snapshot_id":"string","scan_generation":"string","snapshot_sha256":"string"}}'
+	printf '%s\n' '{"status":{},"scan":{},"snapshot":{},"plan":{},"report":{},"snapshot_identity":{},"targets":{},"build_candidate":{},"build_status":{},"build_submit":{"confirmation":"string","action":"string"},"analyze":{"target_ref":"string","snapshot_id":"string","scan_generation":"string","snapshot_sha256":"string"}}'
 	exit 0
 	;;
 call|scan-worker) ;;
@@ -302,13 +302,17 @@ acquire_lock_serialized() {
 	return 1
 }
 
-acquire_lock() {
+open_scan_mutex() {
 	command -v "$FLOCK" >/dev/null 2>&1 || { emit_error LOCK_UNVERIFIABLE "Kernel scan acquisition lock is unavailable"; return 1; }
 	# Keep the inode stable. The kernel releases the lock with the descriptor.
 	if [ -e "$ACQUIRE_MUTEX" ] || [ -L "$ACQUIRE_MUTEX" ]; then
 		safe_regular_file "$ACQUIRE_MUTEX" 0 || { emit_error LOCK_UNVERIFIABLE "Scan acquisition mutex is unsafe"; return 1; }
 	fi
 	exec 9>>"$ACQUIRE_MUTEX"
+}
+
+acquire_lock() {
+	open_scan_mutex || return 1
 	if "$FLOCK" -n 9; then
 		if acquire_lock_serialized; then result=0; else result=$?; fi
 	else
@@ -562,6 +566,25 @@ request_remote_analysis() {
 	printf '%s\n' "$result"
 }
 
+request_remote_build() {
+	build_method=$1
+	if [ "$build_method" = build_submit ]; then
+		open_scan_mutex || return
+		if ! "$FLOCK" -n 9; then
+			emit_error SCAN_BUSY "Another request is acquiring or recovering the scan lock"
+			return
+		fi
+	fi
+	if ! current_remote_snapshot; then
+		emit_error SNAPSHOT_UNVERIFIED "No current byte-verified Snapshot"
+		return
+	fi
+	# The helper inherits fd 9 for submit. A scan cannot acquire execution
+	# rights between Snapshot validation and the bounded HTTPS operation.
+	"$GATEWAY_CLIENT" "$build_method" "$snapshot_id" "$generation" "$SNAPSHOT_FILE_SHA" 2>/dev/null ||
+		emit_error GATEWAY_UNAVAILABLE "Gateway is unavailable"
+}
+
 validate_plan() {
 	[ "$(json_value "$PLAN" '@.schema_version')" = 1.0.0 ] || return 1
 	plan_id=$(json_value "$PLAN" '@.plan_id')
@@ -685,8 +708,13 @@ if [ "$1" = scan-worker ]; then
 	exit
 fi
 case "${2:-}" in
-	targets)
-		"$GATEWAY_CLIENT" targets 2>/dev/null || emit_error GATEWAY_UNAVAILABLE "Gateway is unavailable"
+	targets|build_status)
+		"$GATEWAY_CLIENT" "$2" 2>/dev/null || emit_error GATEWAY_UNAVAILABLE "Gateway is unavailable"
+		exit 0
+		;;
+	build_candidate|build_submit)
+		initialize_state || exit 0
+		request_remote_build "$2"
 		exit 0
 		;;
 	analyze)

@@ -15,6 +15,10 @@ var callTargets = rpc.declare({ object: 'smart_upgrade', method: 'targets', expe
 var callSnapshotIdentity = rpc.declare({ object: 'smart_upgrade', method: 'snapshot_identity', expect: {} });
 var callAnalyze = rpc.declare({ object: 'smart_upgrade', method: 'analyze', params: [ 'target_ref', 'snapshot_id', 'scan_generation', 'snapshot_sha256' ], expect: {} });
 
+var callBuildCandidate = rpc.declare({ object: 'smart_upgrade', method: 'build_candidate', expect: {} });
+var callBuildStatus = rpc.declare({ object: 'smart_upgrade', method: 'build_status', expect: {} });
+var callBuildSubmit = rpc.declare({ object: 'smart_upgrade', method: 'build_submit', params: [ 'confirmation', 'action' ], expect: {} });
+
 function rpcFallback(error) {
 	return {
 		available: false,
@@ -80,6 +84,85 @@ function targetLabel(target) {
 
 function expiryText(expiresAt) {
 	return new Date(expiresAt * 1000).toLocaleString();
+}
+
+function buildPanel() {
+	var candidate = null, pending = false, candidateSequence = 0, statusSequence = 0;
+	var button = E('button', { 'class': 'cbi-button cbi-button-action', 'type': 'button', 'disabled': true },
+		_('Submit build request'));
+	var refresh = E('button', { 'class': 'cbi-button', 'type': 'button' }, _('Refresh build status'));
+	var retry = E('button', { 'class': 'cbi-button', 'type': 'button', 'disabled': true },
+		_('Retry recorded request'));
+	var status = E('p', { 'role': 'status', 'aria-live': 'polite' });
+	var feedback = E('p', { 'role': 'status', 'aria-live': 'polite' });
+	var unavailable = _('Build status unavailable. Refresh to check the recorded request.');
+
+	function showCandidate(reply) {
+		candidate = reply && reply.available === true && typeof reply.confirmation === 'string' &&
+			/^[a-f0-9]{64}$/.test(reply.confirmation) &&
+			(reply.action === 'submit' || reply.action === 'retry') ? reply : null;
+		button.disabled = pending || !candidate || candidate.action !== 'submit';
+		retry.disabled = pending || !candidate || candidate.action !== 'retry';
+	}
+
+	function loadCandidate() {
+		var sequence = ++candidateSequence;
+		showCandidate(null);
+		return callBuildCandidate().catch(function() { return null; }).then(function(reply) {
+			if (sequence === candidateSequence)
+				showCandidate(reply);
+		});
+	}
+
+	function loadStatus() {
+		var sequence = ++statusSequence;
+		return callBuildStatus().catch(function() { return null; }).then(function(reply) {
+			if (sequence !== statusSequence)
+				return;
+			if (reply && reply.available === true)
+				status.textContent = _('Gateway build status') + ' · ' + reply.status;
+			else if (reply && reply.error_code === 'BUILD_NOT_TRACKED')
+				status.textContent = _('No recorded build request.');
+			else if (reply && reply.error_code === 'BUILD_TASK_NOT_FOUND')
+				status.textContent = _('The Gateway has not confirmed the recorded request.');
+			else
+				status.textContent = unavailable;
+		});
+	}
+
+	function submit(action) {
+		if (pending || !candidate || candidate.action !== action)
+			return;
+		var requested = candidate;
+		pending = true;
+		++candidateSequence;
+		++statusSequence;
+		showCandidate(null);
+		status.textContent = _('Submitting build request…');
+		feedback.textContent = '';
+		return callBuildSubmit(requested.confirmation, requested.action).catch(function() { return null; }).then(function(reply) {
+			if (!reply || reply.available !== true || reply.tracking_ref !== requested.confirmation)
+				feedback.textContent = _('Submission could not be confirmed. Check permissions and the recorded task status.');
+			pending = false;
+			return Promise.all([ loadCandidate(), loadStatus() ]);
+		});
+	}
+
+	button.addEventListener('click', function() { return submit('submit'); });
+	retry.addEventListener('click', function() { return submit('retry'); });
+	refresh.addEventListener('click', loadStatus);
+	loadCandidate();
+	loadStatus();
+	return {
+		node: section(_('Gateway build request'), _('A current admitted request and independent Gateway authorization are required.'), [
+			button, retry, refresh, status, feedback
+		]),
+		check: loadCandidate,
+		invalidateCandidate: function() {
+			++candidateSequence;
+			showCandidate(null);
+		}
+	};
 }
 
 function remotePanel() {
@@ -252,6 +335,8 @@ return view.extend({
 	handleScan: function(ev) {
 		if (this.remotePanel)
 			this.remotePanel.invalidate();
+		if (this.buildPanel)
+			this.buildPanel.invalidateCandidate();
 		var button = ev.currentTarget;
 		button.disabled = true;
 		button.classList.add('spinning');
@@ -488,23 +573,26 @@ return view.extend({
 				_('Migration evidence does not match this scan. Refresh to try again.') : report.error_message;
 		this.remotePanel = remotePanel();
 		var gatewayPanel = this.remotePanel;
+		this.buildPanel = buildPanel();
+		var builds = this.buildPanel;
 		var root = E('div', { 'class': 'smart-upgrade-page' }, [
 			E('h1', {}, _('Smart Upgrade')),
 			E('div', { 'class': 'alert-message warning' },
-				_('Read-only Sprint 3 view. Dispatch and flashing are disabled; build allowed never means flash ready.')),
+				_('Gateway build requests require independent authorization. Flashing is unavailable.')),
 			this.renderOverview(snapshot, evidence.report),
 			this.renderScanner(status, snapshotEnvelope),
 			this.renderPackages(snapshot, plan),
 			this.renderServicesAndStorage(snapshot),
 			this.renderReport(evidence.report),
-			gatewayPanel.node
+			gatewayPanel.node,
+			builds.node
 		]);
 		var stateNode = root.querySelector('.smart-upgrade-section:nth-of-type(2) .smart-upgrade-badge');
 		poll.add(function() {
 			return callStatus().catch(function() { return null; }).then(function(next) {
 				if (stateNode)
 					stateNode.textContent = model.display(next && next.scan_status);
-				return gatewayPanel.check(next);
+				return Promise.all([ gatewayPanel.check(next), builds.check() ]);
 			});
 		}, 5);
 		return root;
