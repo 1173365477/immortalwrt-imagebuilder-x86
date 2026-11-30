@@ -689,7 +689,7 @@ def test_handoff_expiry_after_tracking_write_still_blocks_post(client, build_env
 
 @pytest.mark.parametrize("event", ["lost", "refresh", "unknown", "404", "denied", "out_of_order", "scan_changed",
                                    "log_text", "log_limited", "log_out_of_order", "log_task_switch",
-                                   "artifact_new_query", "artifact_new_attempt", "artifact_switch"])
+                                   "artifact_new_query", "artifact_new_attempt", "artifact_switch", "artifact_late_attempt"])
 def test_build_panel_requires_click_and_ignores_late_status(event):
     # Evaluate the real view function with controllable RPC promises and DOM nodes.
     program = r"""
@@ -717,8 +717,9 @@ const rpc = {declare: spec => (...args) => {
   if (spec.method === 'build_status') {
     ++statusReads;
     if (event.startsWith('artifact_')) return Promise.resolve({available:true, status:'SUCCEEDED',
+      dispatch_allowed:false, flash_ready:false,
       tracking_ref:event === 'artifact_switch' && statusReads > 1 ? nextToken : token,
-      attempt_ref:event === 'artifact_new_attempt' && statusReads > 1 ? nextToken : token});
+      attempt_ref:['artifact_new_attempt','artifact_late_attempt'].includes(event) && statusReads > 1 ? nextToken : token});
     if (event === 'out_of_order' && statusReads === 1)
       return new Promise(resolve => { resolveOld = resolve; });
     if (event === '404') return Promise.resolve({available:false, error_code:'BUILD_TASK_NOT_FOUND'});
@@ -785,7 +786,7 @@ const panel = new Function('rpc','E','_',
     const info = nodes.filter(n=>n.attrs.role === 'status').at(-1);
     const initial = query.events.click();
     if (event === 'artifact_new_query') await query.events.click();
-    else await refresh.events.click();
+    else if (event !== 'artifact_late_attempt') await refresh.events.click();
     resolveOldLog();
     await initial;
     assert.equal(download.disabled, event !== 'artifact_new_query');
@@ -1234,3 +1235,29 @@ def test_download_acl_uses_exact_rpc_permission(client, monkeypatch):
     assert session not in repr(argv) and query == {
         "ubus_rpc_session": session, "scope": "ubus", "object": "smart_upgrade", "function": "build_artifact"
     }
+
+
+@pytest.mark.parametrize("method,query,extra,accepted", [
+    ("POST", "", "", True), ("GET", "", "", False), ("POST", "url=ignored", "", False),
+    ("POST", "", "&path=untrusted", False), ("POST", "", "&request_id=untrusted", False),
+    ("POST", "", "&attempt=2", False),
+])
+def test_cgi_accepts_only_session_and_selection(client, monkeypatch, method, query, extra, accepted):
+    from types import SimpleNamespace
+    body = ("sessionid=" + "a" * 32 + "&confirmation=" + "b" * 64 + extra).encode()
+    output = io.BytesIO()
+    monkeypatch.setenv("REQUEST_METHOD", method)
+    monkeypatch.setenv("QUERY_STRING", query)
+    monkeypatch.setenv("CONTENT_TYPE", "application/x-www-form-urlencoded")
+    monkeypatch.setenv("CONTENT_LENGTH", str(len(body)))
+    monkeypatch.setattr(client, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(body)),
+                                                       stdout=SimpleNamespace(buffer=output)))
+    monkeypatch.setattr(client.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(client.signal, "alarm", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(client, "download_current", lambda *args: calls.append(args))
+    client.artifact_cgi()
+    if accepted:
+        assert calls == [(client.DIRECTORY, client.STAGING, "b" * 64, "a" * 32, output)]
+    else:
+        assert not calls and output.getvalue().startswith(b"Status: 403")

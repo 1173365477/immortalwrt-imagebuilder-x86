@@ -131,12 +131,23 @@ function buildPanel() {
 				artifactStatus.textContent = _('Verified firmware unavailable.');
 				return;
 			}
-			selection = reply.confirmation;
-			expires = started + reply.remaining_ms;
-			artifactStatus.textContent = _('Verified') + ' · ' + reply.filename + ' · ' + reply.size_bytes +
-				' B · SHA256 ' + reply.sha256;
-			downloadButton.disabled = false;
-			expiryTimer = setTimeout(clearArtifact, Math.min(expires - performance.now(), 2147483647));
+			return callBuildStatus().catch(function() { return null; }).then(function(current) {
+				if (sequence !== artifactSequence)
+					return;
+				expires = started + reply.remaining_ms;
+				if (!current || current.available !== true || current.tracking_ref !== tracking ||
+				    current.attempt_ref !== attempt || current.status !== 'SUCCEEDED' ||
+				    current.flash_ready !== false || current.dispatch_allowed !== false ||
+				    performance.now() >= expires) {
+					artifactStatus.textContent = _('Verified firmware unavailable.');
+					return;
+				}
+				selection = reply.confirmation;
+				artifactStatus.textContent = _('Verified') + ' · ' + reply.filename + ' · ' + reply.size_bytes +
+					' B · SHA256 ' + reply.sha256;
+				downloadButton.disabled = false;
+				expiryTimer = setTimeout(clearArtifact, Math.min(expires - performance.now(), 2147483647));
+			});
 		});
 	}
 
