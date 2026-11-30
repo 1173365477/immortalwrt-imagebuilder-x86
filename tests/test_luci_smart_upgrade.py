@@ -362,7 +362,7 @@ def test_rpc_lists_only_fixed_read_only_contract():
     assert json.loads(result.stdout) == {
         "status": {}, "scan": {}, "snapshot": {}, "plan": {}, "report": {},
         "targets": {}, "snapshot_identity": {},
-        "build_candidate": {}, "build_status": {},
+        "build_candidate": {}, "build_status": {}, "build_logs": {},
         "build_submit": {"confirmation": "string", "action": "string"},
         "analyze": {"target_ref": "string", "snapshot_id": "string",
                     "scan_generation": "string", "snapshot_sha256": "string"},
