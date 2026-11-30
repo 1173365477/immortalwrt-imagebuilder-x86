@@ -52,7 +52,7 @@ class T14BService:
         finally:
             self._read_slots.release()
 
-    def dispatch(self, task: TaskRecord, verdict: EvidenceVerdict) -> TaskRecord:
+    def dispatch(self, task: TaskRecord, verdict: EvidenceVerdict, credential_id: str) -> TaskRecord:
         if (task.repository != self.repository or not verdict.trusted
                 or verdict.evidence_commit_sha != task.evidence_commit_sha or not verdict.trusted_code_commit_sha
                 or not verdict.target_version or not verdict.snapshot_digest
@@ -61,7 +61,7 @@ class T14BService:
         external_task_id = self.store.external_task_id(task.internal_task_id)
         dispatch_ref = f"{self.evidence_ref_prefix}{external_task_id}"
         intent, _ = self.store.create_dispatch_intent(
-            task, trusted_code_commit_sha=verdict.trusted_code_commit_sha,
+            task, credential_id=credential_id, trusted_code_commit_sha=verdict.trusted_code_commit_sha,
             workflow_id=self.workflow_id, dispatch_ref=dispatch_ref,
             snapshot_digest=verdict.snapshot_digest, plan_digest=verdict.plan_digest,
             target_version=verdict.target_version,

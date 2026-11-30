@@ -538,7 +538,7 @@ def create_app(
                     failure_code=ErrorCode.DISPATCH_DISABLED,
                 )
             else:
-                task = await run_external(t14b_service.dispatch, task, admission)
+                task = await run_external(t14b_service.dispatch, task, admission, identity.credential_id)
         response.status_code = 201 if created else 200
         audit(
             "build_request",

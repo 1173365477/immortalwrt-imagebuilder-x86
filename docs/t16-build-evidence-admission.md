@@ -52,12 +52,14 @@ within its original lifetime. A conflicting repeat cannot replace it.
    checked before creating a durable intent, when claiming an intent
    including startup recovery, and immediately before the external call.
    The predicate checks live admission and grant deadlines, revocation,
-   active device enrollment, workflow and the full task identity. Production
-   time is sampled after SQLite acquires its write lock. An intent is bound
-   to its exact grant, and its final authorization can be consumed once.
-4. Startup sends pending work only if its existing grant passes. An
-   unauthorized legacy or revoked pending intent remains for audit and
-   never dispatches. Already ambiguous attempts can be reconciled without
+   the specific device credential authenticated for the initiating request,
+   workflow and the full task identity. Production time is sampled after
+   SQLite acquires its write lock. An intent stores its exact grant and
+   credential ID, and its final authorization can be consumed once. Another
+   credential for the same device cannot substitute for the initiating one.
+4. Startup sends pending work only if its existing grant and initiating
+   credential both pass. An unauthorized legacy or revoked pending intent
+   remains for audit and never dispatches. Already ambiguous attempts can be reconciled without
    redispatch. Revocation ordered before the final authorization transaction
    blocks the call. Once that transaction commits, the attempt is considered
    started; revocation cannot recall an external request in flight.
@@ -75,8 +77,9 @@ Snapshot, obtains a receipt through the actual HTTP analysis route, and uses
 two local commits and the real T13 verifier. Only a separately granted
 approval reaches the Mock dispatch. Negative tests include foreign devices,
 receipt and evidence drift, revocation, expiry during write-lock waits and
-startup recovery. SQLite updates are additive. Legacy records without a
-grant mapping have no new dispatch authority.
+startup recovery. SQLite schema v4 adds the credential binding to the grant
+mapping without inferring it for older records. Legacy pending intents that
+lack either binding have no new dispatch authority.
 
 A production operator interface, approved commit policy distribution, private
 evidence storage and deployment review remain separate work. LuCI build

@@ -19,7 +19,7 @@ from .models import BuildRequest
 from .state import TaskStatus, ensure_t14a_transition, ensure_t14b_transition
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCRYPT_N = 1 << 14
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -248,9 +248,10 @@ class GatewayStore:
                     CREATE TABLE IF NOT EXISTS dispatch_intent_grants (
                         intent_id TEXT PRIMARY KEY REFERENCES dispatch_intents(dispatch_intent_id),
                         grant_id TEXT UNIQUE NOT NULL REFERENCES build_dispatch_grants(grant_id),
-                        attempted_at INTEGER
+                        attempted_at INTEGER,
+                        credential_id TEXT REFERENCES device_credentials(credential_id)
                     );
-                    INSERT INTO gateway_meta(key, value) VALUES('schema_version', '3')
+                    INSERT INTO gateway_meta(key, value) VALUES('schema_version', '4')
                         ON CONFLICT(key) DO NOTHING;
                     COMMIT;
                     """
@@ -294,6 +295,25 @@ class GatewayStore:
                     connection.execute(
                         "UPDATE gateway_meta SET value='3' WHERE key='schema_version' AND value='2'"
                     )
+                    version = connection.execute(
+                        "SELECT value FROM gateway_meta WHERE key='schema_version'"
+                    ).fetchone()
+                if version is not None and int(version["value"]) == 3:
+                    connection.execute("BEGIN IMMEDIATE")
+                    columns = {
+                        row["name"] for row in connection.execute(
+                            "PRAGMA table_info(dispatch_intent_grants)"
+                        )
+                    }
+                    if "credential_id" not in columns:
+                        connection.execute(
+                            """ALTER TABLE dispatch_intent_grants ADD COLUMN credential_id TEXT
+                               REFERENCES device_credentials(credential_id)"""
+                        )
+                    connection.execute(
+                        "UPDATE gateway_meta SET value='4' WHERE key='schema_version' AND value='3'"
+                    )
+                    connection.commit()
                     version = connection.execute(
                         "SELECT value FROM gateway_meta WHERE key='schema_version'"
                     ).fetchone()
@@ -612,7 +632,7 @@ class GatewayStore:
             raise self._storage_error(exc) from exc
 
     @staticmethod
-    def _require_dispatch_grant(connection, task: TaskRecord, now: int, *,
+    def _require_dispatch_grant(connection, task: TaskRecord, now: int, *, credential_id: str,
                                 code: str, workflow: str, snapshot_digest: str,
                                 plan_digest: str, target_version: str) -> str:
         row = connection.execute(
@@ -624,30 +644,34 @@ class GatewayStore:
                  AND a.snapshot_digest=? AND a.plan_digest=? AND a.target_version=?
                  AND a.expires_at>? AND g.issued_at<=? AND g.expires_at>? AND g.revoked_at IS NULL
                  AND EXISTS (SELECT 1 FROM device_credentials d WHERE d.device_id=a.device_id
-                             AND d.revoked_at IS NULL AND d.expires_at>?)""",
+                             AND d.credential_id=? AND d.revoked_at IS NULL AND d.expires_at>?)""",
             (task.device_id, task.request_id, task.build_input_id, task.build_input_digest,
              task.repository, task.evidence_commit_sha, code, workflow, workflow,
-             snapshot_digest, plan_digest, target_version, now, now, now, now),
+             snapshot_digest, plan_digest, target_version, now, now, now, credential_id, now),
         ).fetchone()
         if row is None:
             raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
         return row["grant_id"]
 
     def _require_intent_grant(self, connection, task: TaskRecord,
-                              intent: sqlite3.Row, now: int) -> None:
-        grant = self._require_dispatch_grant(
-            connection, task, now, code=intent["trusted_code_commit_sha"],
-            workflow=intent["trusted_workflow_id"], snapshot_digest=intent["snapshot_digest"],
-            plan_digest=intent["plan_digest"], target_version=intent["target_version"],
-        )
+                              intent: sqlite3.Row, now: int, *,
+                              expected_credential_id: str | None = None) -> None:
         linked = connection.execute(
-            "SELECT grant_id FROM dispatch_intent_grants WHERE intent_id=?",
+            "SELECT grant_id, credential_id FROM dispatch_intent_grants WHERE intent_id=?",
             (intent["dispatch_intent_id"],),
         ).fetchone()
-        if (linked is None or linked["grant_id"] != grant
+        if (linked is None or linked["credential_id"] is None
+                or expected_credential_id is not None and linked["credential_id"] != expected_credential_id
                 or any(intent[key] != getattr(task, key) for key in (
                     "device_id", "request_id", "build_input_digest", "evidence_commit_sha",
                 )) or intent["expected_runtime_sha"] != task.evidence_commit_sha):
+            raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
+        grant = self._require_dispatch_grant(
+            connection, task, now, credential_id=linked["credential_id"], code=intent["trusted_code_commit_sha"],
+            workflow=intent["trusted_workflow_id"], snapshot_digest=intent["snapshot_digest"],
+            plan_digest=intent["plan_digest"], target_version=intent["target_version"],
+        )
+        if linked["grant_id"] != grant:
             raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
 
     def issue_credential(self, device_id: str, *, ttl_seconds: int, now: int | None = None) -> str:
@@ -969,10 +993,12 @@ class GatewayStore:
         )
 
     def create_dispatch_intent(
-        self, task: TaskRecord, *, trusted_code_commit_sha: str,
+        self, task: TaskRecord, *, credential_id: str, trusted_code_commit_sha: str,
         workflow_id: str, dispatch_ref: str, snapshot_digest: str,
         plan_digest: str, target_version: str, now: int | None = None,
     ) -> tuple[DispatchIntent, bool]:
+        if not credential_id:
+            raise GatewayError(ErrorCode.DISPATCH_NOT_AUTHORIZED, 403)
         external_task_id = self.external_task_id(task.internal_task_id)
         try:
             with self._connect() as connection:
@@ -1012,13 +1038,17 @@ class GatewayStore:
                     if actual != expected:
                         connection.rollback()
                         raise GatewayError(ErrorCode.IDEMPOTENCY_CONFLICT, 409)
+                    if intent.dispatch_state == "PENDING":
+                        self._require_intent_grant(
+                            connection, current, row, timestamp, expected_credential_id=credential_id,
+                        )
                     connection.commit()
                     return intent, False
                 if current.status != TaskStatus.VALIDATED:
                     connection.rollback()
                     raise GatewayError(ErrorCode.BUILD_BLOCKED, 409)
                 grant = self._require_dispatch_grant(
-                    connection, current, timestamp, code=trusted_code_commit_sha,
+                    connection, current, timestamp, credential_id=credential_id, code=trusted_code_commit_sha,
                     workflow=workflow_id, snapshot_digest=snapshot_digest,
                     plan_digest=plan_digest, target_version=target_version,
                 )
@@ -1038,7 +1068,8 @@ class GatewayStore:
                      target_version),
                 )
                 connection.execute(
-                    "INSERT INTO dispatch_intent_grants VALUES (?, ?, NULL)", (intent_id, grant),
+                    "INSERT INTO dispatch_intent_grants (intent_id, grant_id, credential_id) VALUES (?, ?, ?)",
+                    (intent_id, grant, credential_id),
                 )
                 self._transition_in_transaction(
                     connection, current, TaskStatus.DISPATCH_PENDING, timestamp

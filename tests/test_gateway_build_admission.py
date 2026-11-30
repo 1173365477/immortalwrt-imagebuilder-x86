@@ -26,6 +26,7 @@ from test_build_evidence import canonical_digest, frozen_request, rewrite_input,
 from test_gateway_analysis import KEY as COLLECTOR_KEY, frozen_catalog, publish, record as collector_record
 from test_gateway_t14b import (
     CODE, EVIDENCE, REPOSITORY, WORKFLOW, LockWaitClock, TrustedVerifier,
+    dispatch_fixture, fixture_credential_id,
     record_mock_receipt, request, run_after_sqlite_write_lock_wait, seed_mock_admission, service,
 )
 
@@ -51,9 +52,10 @@ def create_validated(store, device_id="router-a", candidate=None):
     return store.transition_task(task.internal_task_id, TaskStatus.VALIDATED)
 
 
-def intent_for(store, task):
+def intent_for(store, task, *, credential_id=None):
     return store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+        task, credential_id=credential_id or fixture_credential_id(store, task),
+        trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )[0]
@@ -69,7 +71,7 @@ def test_legacy_and_unapproved_build_paths_cannot_dispatch(tmp_path):
         assert rejected.json()["error"]["code"] == "DISPATCH_NOT_AUTHORIZED"
         assert client.get("/builds/request-001", headers=header(token)).json()["dispatch_allowed"] is False
         with pytest.raises(GatewayError) as direct:
-            worker.dispatch(task, TrustedVerifier().verify(request()))
+            dispatch_fixture(worker, task, TrustedVerifier().verify(request()))
         assert direct.value.code == ErrorCode.DISPATCH_NOT_AUTHORIZED
         admission_id, _ = seed_mock_admission(store, "router-a", request(), token=token, grant=False)
         assert client.post("/builds", json=request().model_dump(), headers=header(token)).status_code == 403
@@ -223,9 +225,104 @@ def test_revocation_during_ref_resolution_is_checked_before_mock_dispatch(tmp_pa
         return original(*args)
 
     github.resolve_ref = revoke
-    outcome = worker.dispatch(task, TrustedVerifier().verify(request()))
+    outcome = dispatch_fixture(worker, task, TrustedVerifier().verify(request()))
     assert outcome.status == TaskStatus.FAILED
     assert outcome.failure_code == ErrorCode.DISPATCH_NOT_AUTHORIZED
+    assert github.dispatch_calls == 0
+
+
+def invalidate_credential(store, credential_id, reason):
+    if reason == "revoked":
+        store.revoke_credential(credential_id)
+    else:
+        with store._connect() as db:
+            db.execute("UPDATE device_credentials SET expires_at=1 WHERE credential_id=?", (credential_id,))
+
+
+@pytest.mark.parametrize("reason", ["revoked", "expired"])
+@pytest.mark.parametrize("backup", [False, True])
+def test_dispatch_checks_the_http_credential_after_ref_resolution(tmp_path, reason, backup):
+    store, _, github, worker = service(tmp_path)
+    token = store.issue_credential("router-a", ttl_seconds=1800)
+    identity = store.authenticate(token)
+    backup_token = store.issue_credential("router-a", ttl_seconds=1800) if backup else None
+    seed_mock_admission(store, identity.device_id, request(), token=token)
+    resolve_ref = github.resolve_ref
+
+    def invalidate_then_resolve(*args):
+        invalidate_credential(store, identity.credential_id, reason)
+        return resolve_ref(*args)
+
+    github.resolve_ref = invalidate_then_resolve
+    with app_client(store, worker) as client:
+        response = client.post("/builds", json=request().model_dump(), headers=header(token))
+        assert response.status_code == 201
+        assert response.json()["status"] == "FAILED"
+        assert response.json()["failure_code"] == "DISPATCH_NOT_AUTHORIZED"
+        assert response.json()["dispatch_allowed"] is response.json()["flash_ready"] is False
+        assert identity.credential_id not in response.text
+        assert client.get("/builds/request-001", headers=header(token)).status_code == 401
+        if backup_token is not None:
+            retry = client.post("/builds", json=request().model_dump(), headers=header(backup_token))
+            assert retry.status_code == 200
+            assert retry.json()["internal_task_id"] == response.json()["internal_task_id"]
+            assert retry.json()["status"] == "FAILED"
+    assert github.dispatch_calls == 0
+    with store._connect() as db:
+        binding = db.execute("SELECT credential_id, attempted_at FROM dispatch_intent_grants").fetchone()
+        assert tuple(binding) == (identity.credential_id, None)
+
+
+def test_credential_revoked_after_authentication_cannot_create_intent(tmp_path, monkeypatch):
+    store, _, github, worker = service(tmp_path)
+    token = store.issue_credential("router-a", ttl_seconds=1800)
+    identity = store.authenticate(token)
+    store.issue_credential("router-a", ttl_seconds=1800)
+    seed_mock_admission(store, identity.device_id, request(), token=token)
+    dispatch = worker.dispatch
+
+    def dispatch_after_revocation(task, verdict, credential_id):
+        assert credential_id == identity.credential_id
+        store.revoke_credential(credential_id)
+        return dispatch(task, verdict, credential_id)
+
+    monkeypatch.setattr(worker, "dispatch", dispatch_after_revocation)
+    with app_client(store, worker) as client:
+        response = client.post("/builds", json=request().model_dump(), headers=header(token))
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "DISPATCH_NOT_AUTHORIZED"
+    task = store.get_task(identity.device_id, request().request_id)
+    assert store.get_dispatch_intent(task.internal_task_id) is None
+    assert github.dispatch_calls == 0
+
+
+@pytest.mark.parametrize("reason", ["revoked", "expired", "legacy_unbound"])
+def test_startup_never_substitutes_another_device_credential(tmp_path, reason):
+    store, _, github, worker = service(tmp_path)
+    token = store.issue_credential("router-a", ttl_seconds=1800)
+    identity = store.authenticate(token)
+    backup = store.issue_credential(identity.device_id, ttl_seconds=1800)
+    _, grant = seed_mock_admission(store, identity.device_id, request(), token=token)
+    task = create_validated(store, identity.device_id)
+    intent = intent_for(store, task, credential_id=identity.credential_id)
+    if reason == "legacy_unbound":
+        with store._connect() as db:
+            db.execute("ALTER TABLE dispatch_intent_grants DROP COLUMN credential_id")
+            db.execute("UPDATE gateway_meta SET value='3' WHERE key='schema_version'")
+    else:
+        invalidate_credential(store, identity.credential_id, reason)
+
+    restarted = GatewayStore(store.path)
+    restarted.initialize()
+    worker.store = restarted
+    backup_identity = restarted.authenticate(backup)
+    assert worker.recover_startup()["deferred"] == 1
+    assert restarted.get_dispatch_intent(task.internal_task_id) == intent
+    with pytest.raises(GatewayError, match="DISPATCH_NOT_AUTHORIZED"):
+        intent_for(restarted, task, credential_id=backup_identity.credential_id)
+    with restarted._connect() as db:
+        binding = db.execute("SELECT grant_id, credential_id, attempted_at FROM dispatch_intent_grants").fetchone()
+        assert tuple(binding) == (grant, None if reason == "legacy_unbound" else identity.credential_id, None)
     assert github.dispatch_calls == 0
 
 

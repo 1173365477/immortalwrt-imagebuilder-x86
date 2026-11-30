@@ -229,6 +229,25 @@ def service(tmp_path: Path, github=None):
     )
 
 
+
+def fixture_credential_id(store, task):
+    with store._connect() as connection:
+        row = connection.execute(
+            "SELECT credential_id FROM device_credentials WHERE device_id=? ORDER BY rowid DESC LIMIT 1",
+            (task.device_id,),
+        ).fetchone()
+    assert row is not None
+    return row["credential_id"]
+
+
+def dispatch_fixture(worker, task, verdict):
+    return worker.dispatch(task, verdict, fixture_credential_id(worker.store, task))
+
+
+def create_fixture_intent(store, task, **kwargs):
+    return store.create_dispatch_intent(task, credential_id=fixture_credential_id(store, task), **kwargs)
+
+
 def artifact_zip(task, intent, *, firmware=b"firmware", mutate=None):
     provenance = {
         "schema_version": "2.0.0", "provenance_id": "", "digest": "",
@@ -394,8 +413,8 @@ def test_rest_client_rejects_wrong_repository_and_malformed_run():
 def test_dispatch_intent_is_atomic_and_only_one_worker_claims(tmp_path):
     store, _, _, _ = service(tmp_path)
     task = validated_task(store)
-    intent, created = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, created = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64,
         plan_digest="2" * 64, target_version="25.12.2",
@@ -409,9 +428,9 @@ def test_dispatch_intent_is_atomic_and_only_one_worker_claims(tmp_path):
 def test_normal_dispatch_and_replay_create_one_remote_run(tmp_path):
     store, _, api, worker = service(tmp_path)
     task = validated_task(store)
-    queued = worker.dispatch(task, TrustedVerifier().verify(request()))
+    queued = dispatch_fixture(worker, task, TrustedVerifier().verify(request()))
     assert queued.status == TaskStatus.QUEUED
-    replay = worker.dispatch(queued, TrustedVerifier().verify(request()))
+    replay = dispatch_fixture(worker, queued, TrustedVerifier().verify(request()))
     assert replay.status == TaskStatus.QUEUED
     assert api.dispatch_calls == 1
 
@@ -420,10 +439,10 @@ def test_lost_dispatch_response_is_unknown_and_never_blindly_retried(tmp_path):
     api = MockGitHub()
     api.raise_after_dispatch = True
     store, _, _, worker = service(tmp_path, api)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     assert task.status == TaskStatus.DISPATCH_UNKNOWN
     assert api.dispatch_calls == 1
-    replay = worker.dispatch(task, TrustedVerifier().verify(request()))
+    replay = dispatch_fixture(worker, task, TrustedVerifier().verify(request()))
     assert replay.status == TaskStatus.DISPATCH_UNKNOWN
     assert api.dispatch_calls == 1
     reconciled = worker.reconcile(task)
@@ -443,7 +462,7 @@ def test_database_update_failure_after_dispatch_stays_unknown(tmp_path, monkeypa
         return original(*args, **kwargs)
 
     monkeypatch.setattr(store, "bind_dispatch_run", fail_once)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     assert api.dispatch_calls == 1
     assert task.status == TaskStatus.DISPATCH_UNKNOWN
 
@@ -451,7 +470,7 @@ def test_database_update_failure_after_dispatch_stays_unknown(tmp_path, monkeypa
 def test_untrusted_evidence_cannot_create_dispatch_intent(tmp_path):
     store, _, api, worker = service(tmp_path)
     with pytest.raises(GatewayError) as raised:
-        worker.dispatch(validated_task(store), EvidenceVerdict(False))
+        dispatch_fixture(worker, validated_task(store), EvidenceVerdict(False))
     assert raised.value.code == ErrorCode.BUILD_BLOCKED
     assert api.dispatch_calls == 0
 
@@ -460,7 +479,7 @@ def test_legacy_dispatch_without_run_id_uses_exact_unique_correlation(tmp_path):
     api = MockGitHub()
     api.response = DispatchResponse(None)
     store, _, _, worker = service(tmp_path, api)
-    queued = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    queued = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     assert queued.status == TaskStatus.QUEUED
     assert queued.github_run_id == 101
 
@@ -469,7 +488,7 @@ def test_ambiguous_or_wrong_ref_fails_closed(tmp_path):
     api = MockGitHub()
     api.ref_sha = "d" * 40
     store, _, _, worker = service(tmp_path, api)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     assert task.status == TaskStatus.DISPATCH_UNKNOWN
     api.runs.append(api.run(run_id=102))
     with pytest.raises(GatewayError) as raised:
@@ -479,7 +498,7 @@ def test_ambiguous_or_wrong_ref_fails_closed(tmp_path):
 
 def test_run_success_requires_artifact_verification(tmp_path):
     store, _, api, worker = service(tmp_path)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     api.runs = [api.run(status="in_progress")]
     task = worker.poll(task)
     assert task.status == TaskStatus.RUNNING
@@ -501,7 +520,7 @@ def test_run_success_requires_artifact_verification(tmp_path):
 )
 def test_terminal_unsuccessful_runs_never_become_success(tmp_path, status, conclusion):
     store, _, api, worker = service(tmp_path)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     api.runs = [api.run(status=status, conclusion=conclusion)]
     task = worker.poll(task)
     assert task.status == TaskStatus.BUILD_FAILED
@@ -509,7 +528,7 @@ def test_terminal_unsuccessful_runs_never_become_success(tmp_path, status, concl
 
 def test_manual_rerun_attempt_cannot_replace_bound_attempt(tmp_path):
     store, _, api, worker = service(tmp_path)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     api.runs = [api.run(run_attempt=2, status="in_progress")]
     with pytest.raises(GatewayError) as raised:
         worker.poll(task)
@@ -523,7 +542,7 @@ def test_manual_rerun_attempt_cannot_replace_bound_attempt(tmp_path):
 )
 def test_artifact_attacks_fail_closed(tmp_path, attack):
     store, _, api, worker = service(tmp_path)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     task = store.transition_task(task.internal_task_id, TaskStatus.RUNNING, allow_t14b=True)
     task = store.transition_task(task.internal_task_id, TaskStatus.VERIFYING_ARTIFACT, allow_t14b=True)
     intent = store.get_dispatch_intent(task.internal_task_id)
@@ -602,7 +621,7 @@ def test_read_only_github_calls_retry_but_dispatch_does_not(tmp_path, exception)
     api.resolve_ref = flaky
     store, _, _, worker = service(tmp_path, api)
     worker.sleep = lambda _: None
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     assert task.status == TaskStatus.QUEUED
     assert calls == 2
     assert api.dispatch_calls == 1
@@ -611,8 +630,8 @@ def test_read_only_github_calls_retry_but_dispatch_does_not(tmp_path, exception)
 def test_startup_recovery_marks_inflight_dispatch_unknown_without_redispatch(tmp_path):
     store, _, api, worker = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64,
         plan_digest="2" * 64, target_version="25.12.2",
@@ -629,8 +648,8 @@ def test_startup_recovery_marks_inflight_dispatch_unknown_without_redispatch(tmp
 def test_startup_recovery_dispatches_never_claimed_intent_once(tmp_path):
     store, _, api, worker = service(tmp_path)
     task = validated_task(store)
-    store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64,
         plan_digest="2" * 64, target_version="25.12.2",
@@ -646,8 +665,8 @@ def test_startup_recovery_isolates_expired_task_and_continues_after_restart(tmp_
     api.raise_after_dispatch = True
     store, _, _, worker = service(tmp_path, api)
     expired_request = request(request_id="expired-request")
-    expired = worker.dispatch(
-        validated_task(store, build_request=expired_request),
+    expired = dispatch_fixture(
+        worker, validated_task(store, build_request=expired_request),
         TrustedVerifier().verify(expired_request),
     )
     assert expired.status == TaskStatus.DISPATCH_UNKNOWN
@@ -655,8 +674,8 @@ def test_startup_recovery_isolates_expired_task_and_continues_after_restart(tmp_
     api.raise_after_dispatch = False
     api.response = DispatchResponse(102)
     healthy_request = request(request_id="healthy-request")
-    healthy = worker.dispatch(
-        validated_task(store, build_request=healthy_request),
+    healthy = dispatch_fixture(
+        worker, validated_task(store, build_request=healthy_request),
         TrustedVerifier().verify(healthy_request),
     )
     assert healthy.status == TaskStatus.QUEUED
@@ -708,8 +727,8 @@ def test_startup_recovery_continues_across_expired_corrupt_and_healthy_tasks(
     for index, request_id in enumerate(("expired", "corrupt", "healthy"), start=101):
         api.response = DispatchResponse(index)
         build_request = request(request_id=request_id)
-        tasks.append(worker.dispatch(
-            validated_task(store, device_id=f"router-{request_id}",
+        tasks.append(dispatch_fixture(
+            worker, validated_task(store, device_id=f"router-{request_id}",
                            build_request=build_request),
             TrustedVerifier().verify(build_request),
         ))
@@ -742,8 +761,8 @@ def test_startup_recovery_never_claims_expired_pending_dispatch(tmp_path):
     store, _, api, worker = service(tmp_path)
     task = validated_task(store)
     external = store.external_task_id(task.internal_task_id)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{external}", snapshot_digest="1" * 64,
         plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -766,8 +785,8 @@ def test_expired_task_cannot_create_dispatch_intent(tmp_path):
     store, _, api, _ = service(tmp_path)
     task = validated_task(store)
     with pytest.raises(GatewayError) as raised:
-        store.create_dispatch_intent(
-            task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+        create_fixture_intent(
+            store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
             dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
             snapshot_digest="1" * 64, plan_digest="2" * 64,
             target_version="25.12.2", now=task.expires_at,
@@ -781,8 +800,8 @@ def test_expired_task_cannot_create_dispatch_intent(tmp_path):
 def test_expired_pending_intent_cannot_be_claimed_atomically(tmp_path):
     store, _, api, _ = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -803,7 +822,7 @@ def test_normal_dispatch_path_fails_if_task_expires_before_claim(tmp_path, monke
         lambda intent_id: original(intent_id, now=task.expires_at),
     )
     with pytest.raises(GatewayError) as raised:
-        worker.dispatch(task, TrustedVerifier().verify(request()))
+        dispatch_fixture(worker, task, TrustedVerifier().verify(request()))
     assert raised.value.code == ErrorCode.REQUEST_EXPIRED
     assert api.dispatch_calls == 0
     intent = store.get_dispatch_intent(task.internal_task_id)
@@ -816,14 +835,14 @@ def test_recovery_expiry_between_check_and_claim_does_not_dispatch(
 ):
     store, _, api, worker = service(tmp_path)
     expired = validated_task(store, build_request=request(request_id="boundary"))
-    expired_intent, _ = store.create_dispatch_intent(
-        expired, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    expired_intent, _ = create_fixture_intent(
+        store, expired, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(expired.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
     healthy = validated_task(store, build_request=request(request_id="healthy"))
-    healthy_intent, _ = store.create_dispatch_intent(
-        healthy, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    healthy_intent, _ = create_fixture_intent(
+        store, healthy, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(healthy.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -858,8 +877,8 @@ def test_claimed_task_expiring_after_ref_resolution_fails_before_dispatch(
 ):
     store, _, api, worker = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -884,7 +903,7 @@ def test_unknown_dispatch_that_later_expires_is_never_redispatched(tmp_path):
     api = MockGitHub()
     api.raise_after_dispatch = True
     store, _, _, worker = service(tmp_path, api)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     assert task.status == TaskStatus.DISPATCH_UNKNOWN
     assert api.dispatch_calls == 1
     with store._connect() as connection:
@@ -909,8 +928,8 @@ def test_unknown_dispatch_that_later_expires_is_never_redispatched(tmp_path):
 def test_concurrent_workers_cannot_claim_at_expiry_boundary(tmp_path):
     store, _, api, _ = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -943,8 +962,8 @@ def test_intent_creation_rechecks_expiry_after_sqlite_lock_wait(tmp_path, monkey
     clock = LockWaitClock(100)
     pool, future = run_after_sqlite_write_lock_wait(
         store, monkeypatch, clock,
-        lambda: store.create_dispatch_intent(
-            task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+        lambda: create_fixture_intent(
+            store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
             dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
             snapshot_digest="1" * 64, plan_digest="2" * 64,
             target_version="25.12.2",
@@ -964,8 +983,8 @@ def test_intent_creation_rechecks_expiry_after_sqlite_lock_wait(tmp_path, monkey
 def test_claim_rechecks_expiry_after_sqlite_lock_wait(tmp_path, monkeypatch):
     store, _, api, _ = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -996,8 +1015,8 @@ def test_final_authorization_rechecks_expiry_after_sqlite_lock_wait(
 ):
     store, _, api, _ = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -1029,8 +1048,8 @@ def test_final_authorization_rechecks_expiry_after_sqlite_lock_wait(
 def test_sqlite_lock_wait_expiry_prevents_mock_dispatch(tmp_path, monkeypatch):
     store, _, api, worker = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -1059,8 +1078,8 @@ def test_sqlite_expiry_boundary_preserves_audit_and_terminal_state(
 ):
     store, _, api, _ = service(tmp_path)
     task = validated_task(store)
-    intent, _ = store.create_dispatch_intent(
-        task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+    intent, _ = create_fixture_intent(
+        store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
         dispatch_ref=f"evidence/{store.external_task_id(task.internal_task_id)}",
         snapshot_digest="1" * 64, plan_digest="2" * 64, target_version="25.12.2",
     )
@@ -1180,7 +1199,7 @@ def test_restart_preserves_external_intent_without_redispatch(tmp_path):
     api = MockGitHub()
     api.raise_after_dispatch = True
     store, _, _, worker = service(tmp_path, api)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     assert task.status == TaskStatus.DISPATCH_UNKNOWN
     restarted = GatewayStore(store.path)
     restarted.initialize()
@@ -1192,7 +1211,7 @@ def test_restart_preserves_external_intent_without_redispatch(tmp_path):
 
 def test_tokens_are_not_persisted_or_returned(tmp_path):
     store, _, _, worker = service(tmp_path)
-    worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     raw = store.path.read_bytes()
     assert b"CANARY-INSTALLATION-TOKEN" not in raw
 
@@ -1207,13 +1226,13 @@ def test_cross_device_request_id_cannot_share_github_run(
         api.response = DispatchResponse(None)
     store, _, _, worker = service(tmp_path, api)
     first_request = request()
-    first = worker.dispatch(
-        validated_task(store, device_id="router-a", build_request=first_request),
+    first = dispatch_fixture(
+        worker, validated_task(store, device_id="router-a", build_request=first_request),
         TrustedVerifier().verify(first_request),
     )
     second_request = request(digest=second_digest)
-    second = worker.dispatch(
-        validated_task(store, device_id="router-b", build_request=second_request),
+    second = dispatch_fixture(
+        worker, validated_task(store, device_id="router-b", build_request=second_request),
         TrustedVerifier().verify(second_request),
     )
     first_intent = store.get_dispatch_intent(first.internal_task_id)
@@ -1230,14 +1249,14 @@ def test_cross_device_tasks_bind_distinct_run_ids(tmp_path):
     api = MockGitHub()
     store, _, _, worker = service(tmp_path, api)
     first_request = request()
-    first = worker.dispatch(
-        validated_task(store, device_id="router-a", build_request=first_request),
+    first = dispatch_fixture(
+        worker, validated_task(store, device_id="router-a", build_request=first_request),
         TrustedVerifier().verify(first_request),
     )
     api.response = DispatchResponse(102)
     second_request = request()
-    second = worker.dispatch(
-        validated_task(store, device_id="router-b", build_request=second_request),
+    second = dispatch_fixture(
+        worker, validated_task(store, device_id="router-b", build_request=second_request),
         TrustedVerifier().verify(second_request),
     )
     assert (first.github_run_id, second.github_run_id) == (101, 102)
@@ -1267,7 +1286,7 @@ def test_log_archive_is_bounded_sanitized_and_binary_safe():
 
 def test_logs_require_exact_run_attempt_identity(tmp_path):
     store, _, api, worker = service(tmp_path)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     api.runs = [api.run(run_attempt=2)]
     with pytest.raises(GatewayError) as raised:
         worker.logs(task)
@@ -1402,8 +1421,8 @@ def test_crash_recovery_keeps_cross_device_dispatch_identity_separate(tmp_path):
     intents = []
     for task in tasks:
         external = store.external_task_id(task.internal_task_id)
-        intent, _ = store.create_dispatch_intent(
-            task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
+        intent, _ = create_fixture_intent(
+            store, task, trusted_code_commit_sha=CODE, workflow_id=WORKFLOW,
             dispatch_ref=f"evidence/{external}", snapshot_digest="1" * 64,
             plan_digest="2" * 64, target_version="25.12.2",
         )
@@ -1433,7 +1452,7 @@ def test_crash_recovery_keeps_cross_device_dispatch_identity_separate(tmp_path):
 
 def test_artifact_verification_is_streamed_and_serialized_per_task(tmp_path):
     store, _, api, worker = service(tmp_path)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     task = store.transition_task(task.internal_task_id, TaskStatus.RUNNING, allow_t14b=True)
     task = store.transition_task(
         task.internal_task_id, TaskStatus.VERIFYING_ARTIFACT, allow_t14b=True
@@ -1472,7 +1491,7 @@ def test_artifact_verification_is_streamed_and_serialized_per_task(tmp_path):
 
 def test_artifact_lock_registry_keeps_waiters_on_one_lock_after_failure(tmp_path):
     store, _, api, worker = service(tmp_path)
-    task = worker.dispatch(validated_task(store), TrustedVerifier().verify(request()))
+    task = dispatch_fixture(worker, validated_task(store), TrustedVerifier().verify(request()))
     task = store.transition_task(task.internal_task_id, TaskStatus.RUNNING, allow_t14b=True)
     task = store.transition_task(
         task.internal_task_id, TaskStatus.VERIFYING_ARTIFACT, allow_t14b=True
