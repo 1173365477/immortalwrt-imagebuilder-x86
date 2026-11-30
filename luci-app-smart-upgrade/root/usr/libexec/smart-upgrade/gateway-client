@@ -369,7 +369,9 @@ def build_operation(method, config, endpoint, subject, params, directory):
         if action == "submit":
             state["latest"] = request["request_id"]
             state["requests"][state["latest"]] = {"request": request, "confirmation": confirmation}
-            write_tracking(directory, state)
+        # A visible rename does not prove the directory sync succeeded. Publish
+        # the same validated journal durably even when replaying a recorded request.
+        write_tracking(directory, state)
         # Recheck after fsync, before the only POST path. The scan gate is held by rpcd.
         if (build_handoff(directory, owner[0], subject) != candidate_handoff
                 or read_private(directory, "gateway.json") != config):

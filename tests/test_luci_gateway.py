@@ -776,3 +776,53 @@ def test_unsafe_tracking_cannot_submit(client, build_environment, monkeypatch, d
     with pytest.raises(expected):
         submit_build(client, directory, candidate)
     assert not calls and github.dispatch_calls == 0
+
+
+def test_build_retry_requires_durable_tracking_after_directory_sync_failure(
+    client, build_environment, monkeypatch,
+):
+    import os
+    import stat
+
+    from test_gateway_t14b import WORKFLOW
+
+    directory, handoff, store, github, admission, calls = build_environment
+    store.grant_build_dispatch(admission, WORKFLOW, int(time.time()) + 120)
+    candidate = build_rpc(client, directory, "build_candidate")
+    path = directory / client.BUILD_STATE
+    fsync = os.fsync
+    failed_syncs = []
+
+    def fail_directory_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            # The rename has already exposed the complete journal to readers.
+            failed_syncs.append(path.read_bytes())
+            raise OSError("synthetic directory fsync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(client.os, "fsync", fail_directory_sync)
+        with pytest.raises(OSError, match="synthetic directory fsync failure"):
+            submit_build(client, directory, candidate)
+        assert not calls and github.dispatch_calls == 0
+        state = json.loads(path.read_bytes())
+        request_id = handoff["request"]["request_id"]
+        assert state["latest"] == request_id
+        assert state["requests"][request_id]["request"] == handoff["request"]
+
+        retry = build_rpc(client, directory, "build_candidate")
+        assert retry["action"] == "retry"
+        assert retry["confirmation"] == candidate["confirmation"]
+        with pytest.raises(OSError, match="synthetic directory fsync failure"):
+            submit_build(client, directory, retry)
+        assert not calls and github.dispatch_calls == 0
+        assert failed_syncs == [path.read_bytes()] * 2
+
+    for _ in range(2):
+        response = submit_build(client, directory, retry)
+        assert response["status"] == "QUEUED"
+        assert response["tracking_ref"] == candidate["confirmation"]
+        assert response["flash_ready"] is response["dispatch_allowed"] is False
+    assert calls == [("/builds", handoff["request"])] * 2
+    assert json.loads(path.read_bytes()) == state
+    assert github.dispatch_calls == 1

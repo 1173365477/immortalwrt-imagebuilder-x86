@@ -42,9 +42,12 @@ initiating credential. The handoff creates no grant.
 
 First submission writes the full immutable request, bound to the configured
 device and origin, to a mode 0600 journal under the private configuration
-directory. File and directory sync happen before POST. The kernel locks serialize
-concurrent submissions and prevent local scan acquisition during verification
-and the bounded POST. An initial submit for an already tracked ID is rejected.
+directory. Both first submission and explicit retry sync the complete journal
+and its directory under lock before POST. If either sync fails, the helper
+sends no POST. A journal visible after a failed directory sync retains the
+request identity for an explicit retry after storage recovers. The kernel locks
+serialize concurrent submissions and prevent local scan acquisition during
+verification and the bounded POST. An initial submit for an already tracked ID is rejected.
 The separate Retry button requires the same stored request and confirmation and
 a current handoff. A changed scan can disqualify retry without removing the
 ability to query the last tracked task.
