@@ -21,6 +21,11 @@ var callArtifact = rpc.declare({ object: 'smart_upgrade', method: 'build_artifac
 var callBuildLogs = rpc.declare({ object: 'smart_upgrade', method: 'build_logs', expect: {} });
 var callBuildSubmit = rpc.declare({ object: 'smart_upgrade', method: 'build_submit', params: [ 'confirmation', 'action' ], expect: {} });
 
+function canCall(method) {
+	var writes = L.env.nodespec && L.env.nodespec.smart_upgrade_writes;
+	return !!writes && writes[method] === true;
+}
+
 function rpcFallback(error) {
 	return {
 		available: false,
@@ -41,9 +46,8 @@ function badge(value) {
 function section(title, description, content) {
 	return E('section', { 'class': 'cbi-section smart-upgrade-section' }, [
 		E('h2', {}, title),
-		description ? E('p', { 'class': 'smart-upgrade-description' }, description) : '',
-		content
-	]);
+		description ? E('p', { 'class': 'smart-upgrade-description' }, description) : ''
+	].concat(content));
 }
 
 function keyValueTable(rows) {
@@ -88,7 +92,7 @@ function expiryText(expiresAt) {
 	return new Date(expiresAt * 1000).toLocaleString();
 }
 
-function buildPanel() {
+function buildPanel(canSubmit) {
 	var candidate = null, pending = false, candidateSequence = 0, statusSequence = 0;
 	var tracking = null, logSequence = 0;
 	var button = E('button', { 'class': 'cbi-button cbi-button-action', 'type': 'button', 'disabled': true },
@@ -171,7 +175,7 @@ function buildPanel() {
 	var unavailable = _('Build status unavailable. Refresh to check the recorded request.');
 
 	function showCandidate(reply) {
-		candidate = reply && reply.available === true && typeof reply.confirmation === 'string' &&
+		candidate = canSubmit && reply && reply.available === true && typeof reply.confirmation === 'string' &&
 			/^[a-f0-9]{64}$/.test(reply.confirmation) &&
 			(reply.action === 'submit' || reply.action === 'retry') ? reply : null;
 		button.disabled = pending || !candidate || candidate.action !== 'submit';
@@ -287,7 +291,7 @@ function buildPanel() {
 	};
 }
 
-function remotePanel() {
+function remotePanel(canAnalyze) {
 	var state = new remote.AnalysisDisplay();
 	var catalog = [], refreshSequence = 0, expiryTimer;
 	var normalMessage = _('Unknown — no current analysis.');
@@ -317,7 +321,7 @@ function remotePanel() {
 		}
 		var target = state.target;
 		var result = state.result;
-		analyze.disabled = !target || state.pending;
+		analyze.disabled = !canAnalyze || !target || state.pending;
 		targetDetails.textContent = target ? _('Target expires') + ' ' + expiryText(target.expires_at) : '';
 		if (result) {
 			var packages = result.package_summary;
@@ -368,6 +372,8 @@ function remotePanel() {
 	}
 
 	function requestAnalysis() {
+		if (!canAnalyze)
+			return;
 		var sequence = state.begin();
 		show(_('Analyzing the current scan…'));
 		return callSnapshotIdentity().catch(function() { return null; }).then(function(before) {
@@ -450,7 +456,8 @@ return view.extend({
 			callStatus().catch(rpcFallback),
 			callSnapshot().catch(rpcFallback),
 			callPlan().catch(rpcFallback),
-			callReport().catch(rpcFallback)
+			callReport().catch(rpcFallback),
+			canCall('scan'), canCall('analyze'), canCall('build_submit')
 		]);
 	},
 
@@ -507,7 +514,7 @@ return view.extend({
 			]));
 	},
 
-	renderScanner: function(status, snapshotEnvelope) {
+	renderScanner: function(status, snapshotEnvelope, canScan) {
 		var error = status.error_message || snapshotEnvelope.error_message;
 		var content = E('div', {}, [
 			keyValueTable([
@@ -520,7 +527,7 @@ return view.extend({
 			E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', {
 					'class': 'btn cbi-button cbi-button-action',
-					'disabled': status.scan_status === 'running',
+					'disabled': !canScan || status.scan_status === 'running' ? 'disabled' : null,
 					'click': ui.createHandlerFn(this, 'handleScan')
 				}, status.scan_status === 'running' ? _('Scanning…') : _('Start read-only scan'))
 			])
@@ -693,16 +700,16 @@ return view.extend({
 		if (evidence.report.available !== true)
 			evidence.report.error_message = report.available === true ?
 				_('Migration evidence does not match this scan. Refresh to try again.') : report.error_message;
-		this.remotePanel = remotePanel();
+		this.remotePanel = remotePanel(data[5] === true);
 		var gatewayPanel = this.remotePanel;
-		this.buildPanel = buildPanel();
+		this.buildPanel = buildPanel(data[6] === true);
 		var builds = this.buildPanel;
 		var root = E('div', { 'class': 'smart-upgrade-page' }, [
 			E('h1', {}, _('Smart Upgrade')),
 			E('div', { 'class': 'alert-message warning' },
 				_('Gateway build requests require independent authorization. Flashing is unavailable.')),
 			this.renderOverview(snapshot, evidence.report),
-			this.renderScanner(status, snapshotEnvelope),
+			this.renderScanner(status, snapshotEnvelope, data[4] === true),
 			this.renderPackages(snapshot, plan),
 			this.renderServicesAndStorage(snapshot),
 			this.renderReport(evidence.report),

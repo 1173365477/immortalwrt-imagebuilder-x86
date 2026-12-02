@@ -3,7 +3,7 @@
 		"title": "Smart Upgrade",
 		"order": 85,
 		"action": {
-			"type": "view",
+			"type": "template",
 			"path": "smart-upgrade/overview"
 		},
 		"depends": {

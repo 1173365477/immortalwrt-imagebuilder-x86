@@ -308,6 +308,35 @@ process.stdout.write(JSON.stringify(state.result && state.result.status));
     }) == {"match": "blocked", "out_of_order": "eligible"}.get(event)
 
 
+@pytest.mark.parametrize("grants,expected", [
+    ({"scan": True}, [True, False, False]),
+    ({"analyze": True}, [False, True, False]),
+    ({"build_submit": True}, [False, False, True]),
+    ({"scan": "true", "analyze": 1}, [False, False, False]),
+    (None, [False, False, False]),
+])
+def test_view_loads_independent_session_permissions(grants, expected):
+    program = r"""
+const fs = require('fs'), assert = require('node:assert/strict');
+const grants = JSON.parse(fs.readFileSync(0));
+let accessCalls = 0;
+const rpc = {declare: spec => async () => {
+  if (spec.object === 'session') {
+    accessCalls++;
+    throw new Error('Permission denied');
+  }
+  return {};
+}};
+const L = {env: {nodespec: {smart_upgrade_writes: grants}}};
+const view = new Function('L','rpc','view',fs.readFileSync(process.argv[2], 'utf8'))(L, rpc, {extend:x=>x});
+view.load().then(data => {
+  assert.equal(accessCalls, 0);
+  process.stdout.write(JSON.stringify(data.slice(4)));
+});
+"""
+    assert run_node(program, grants) == expected
+
+
 @pytest.mark.parametrize("event", ["match", "denied", "clock_slow", "clock_fast", "delayed",
                                    "status_denied", "status_unavailable", "late_after_denial"])
 def test_panel_shows_only_current_verified_results(event):
@@ -366,7 +395,7 @@ const view = new Function('rpc','model','remote','E','_','window','view','poll',
   {querySelector: () => true});
 for (const name of ['renderOverview', 'renderScanner', 'renderPackages', 'renderServicesAndStorage', 'renderReport'])
   view[name] = () => E('div', {});
-view.render([{}, {}, {}, {}]);
+view.render([{}, {}, {}, {}, true, true, true]);
 (async function() {
   await new Promise(resolve => setImmediate(resolve));
   const select = elements.find(el => el.tag === 'select'), buttons = elements.filter(el => el.tag === 'button');
@@ -749,13 +778,14 @@ const rpc = {declare: spec => (...args) => {
   throw new Error('Unexpected RPC method ' + spec.method);
 }};
 function E(tag, attrs, text) {
+  if (Array.isArray(text)) assert.ok(!text.some(Array.isArray), 'LuCI expects a flat child list');
   const node = {tag, attrs, textContent:text, events:{}, addEventListener(k, fn) { this.events[k] = fn; },
                 set innerHTML(value) { throw new Error('Unexpected HTML rendering'); }};
   nodes.push(node);
   return node;
 }
 const panel = new Function('rpc','E','_',
-  source.slice(0, source.lastIndexOf('return view.extend(')) + 'return buildPanel();'
+  source.slice(0, source.lastIndexOf('return view.extend(')) + 'return buildPanel(true);'
 )(rpc, E, x=>x);
 (async function() {
   await new Promise(resolve => setImmediate(resolve));

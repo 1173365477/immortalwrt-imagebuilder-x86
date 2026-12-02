@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # rpcd exec provider for Smart Upgrade evidence and Gateway requests.
-set -eu
+# jshn uses unset namespace and state variables as empty strings.
+set -e
 
 umask 077
 LC_ALL=C

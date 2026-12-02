@@ -71,6 +71,7 @@ def test_luci_prepare_callback_stages_complete_executable_package(tmp_path):
         "www/luci-static/resources/smart-upgrade/remote.js": 0o644,
         "usr/share/rpcd/acl.d/luci-app-smart-upgrade.json": 0o644,
         "usr/share/luci/menu.d/luci-app-smart-upgrade.json": 0o644,
+        "usr/share/ucode/luci/template/smart-upgrade/overview.ut": 0o644,
         "www/luci-static/resources/view/smart-upgrade/overview.js": 0o644,
     }
     for name, mode in expected.items():
@@ -168,6 +169,7 @@ def test_pinned_official_luci_25_12_rules_execute_package_prepare(tmp_path):
         "www/luci-static/resources/smart-upgrade/remote.js": 0o644,
         "usr/share/rpcd/acl.d/luci-app-smart-upgrade.json": 0o644,
         "usr/share/luci/menu.d/luci-app-smart-upgrade.json": 0o644,
+        "usr/share/ucode/luci/template/smart-upgrade/overview.ut": 0o644,
         "www/luci-static/resources/view/smart-upgrade/overview.js": 0o644,
         "www/luci-static/resources/smart-upgrade/model.js": 0o644,
     }
